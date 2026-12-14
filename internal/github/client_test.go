@@ -720,6 +720,60 @@ func TestClientHardening(t *testing.T) {
 			t.Fatalf("unexpected repository metadata: %+v err=%v", repo, err)
 		}
 	})
+
+	t.Run("tracks rate limit status, IsRateLimitError, and parses merge queue timestamps", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/repos/o/r":
+				w.Header().Set("X-RateLimit-Resource", "core")
+				w.Header().Set("X-RateLimit-Limit", "5000")
+				w.Header().Set("X-RateLimit-Remaining", "4123")
+				_, _ = w.Write([]byte(`{"id":1,"name":"r","owner":{"login":"o"}}`))
+			case "/graphql":
+				w.Header().Set("X-RateLimit-Resource", "graphql")
+				w.Header().Set("X-RateLimit-Limit", "15000")
+				w.Header().Set("X-RateLimit-Remaining", "3890")
+				_, _ = w.Write([]byte(`{"data":{"repository":{"mergeQueue":{"entries":{"pageInfo":{"hasNextPage":false},"nodes":[{"position":1,"state":"AWAITING_CHECKS","enqueuedAt":"2026-12-14T10:00:00Z","headCommit":{"oid":"mg1","committedDate":"2026-12-14T10:02:00Z"},"baseCommit":{"oid":"base1"},"pullRequest":{"id":"PR_1","number":7,"headRefOid":"prhead1","state":"OPEN"}}]}}}}}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := NewClient("tok", WithBaseURL(srv.URL), WithGraphQLURL(srv.URL+"/graphql"))
+		if st := c.RateLimitStatus(); st.CoreRemaining >= 0 || st.CoreLimit >= 0 || st.GraphQLRemaining >= 0 || st.GraphQLLimit >= 0 {
+			t.Fatalf("expected unknown rate limits before any request, got %+v", st)
+		}
+		if _, err := c.GetRepository(context.Background(), "o", "r"); err != nil {
+			t.Fatal(err)
+		}
+		entries, err := c.ListMergeQueueEntries(context.Background(), "o", "r", "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := c.RateLimitStatus()
+		if st.CoreRemaining != 4123 || st.CoreLimit != 5000 || st.GraphQLRemaining != 3890 || st.GraphQLLimit != 15000 {
+			t.Fatalf("unexpected rate limit status: %+v", st)
+		}
+		if len(entries) != 1 || entries[0].EnqueuedAt.IsZero() || entries[0].HeadCommitCommittedAt.IsZero() {
+			t.Fatalf("expected parsed merge queue timestamps, got %+v", entries)
+		}
+		if !entries[0].HeadCommitCommittedAt.Equal(time.Date(2026, 12, 14, 10, 2, 0, 0, time.UTC)) {
+			t.Fatalf("unexpected HeadCommitCommittedAt: %v", entries[0].HeadCommitCommittedAt)
+		}
+		if !IsRateLimitError(&APIError{StatusCode: http.StatusTooManyRequests}) {
+			t.Error("expected 429 to be a rate-limit error")
+		}
+		if !IsRateLimitError(&APIError{StatusCode: http.StatusForbidden, RetryAfter: "60", Message: "secondary rate limit"}) {
+			t.Error("expected 403 with Retry-After to be a rate-limit error")
+		}
+		if IsRateLimitError(&APIError{StatusCode: http.StatusForbidden, Message: "Resource not accessible by integration"}) {
+			t.Error("plain 403 permission error must not be treated as rate-limit error")
+		}
+		if !IsRateLimitError(&GraphQLError{Types: []string{"RATE_LIMITED"}, Messages: []string{"API rate limit exceeded"}}) {
+			t.Error("expected GraphQL RATE_LIMITED to be a rate-limit error")
+		}
+	})
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

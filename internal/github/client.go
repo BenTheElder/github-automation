@@ -30,6 +30,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -56,14 +57,18 @@ var errCrossOriginRedirect = errors.New("refusing cross-origin redirect")
 
 // Client talks to GitHub's REST and GraphQL APIs
 type Client struct {
-	httpClient      *http.Client
-	baseURL         string
-	graphqlURL      string
-	token           string
-	maxResponseBody int64
-	maxAttempts     int
-	retryBaseDelay  time.Duration
-	sleepFn         func(context.Context, time.Duration) error
+	httpClient                *http.Client
+	baseURL                   string
+	graphqlURL                string
+	token                     string
+	maxResponseBody           int64
+	maxAttempts               int
+	retryBaseDelay            time.Duration
+	sleepFn                   func(context.Context, time.Duration) error
+	coreRateLimitRemaining    atomic.Int64
+	coreRateLimitLimit        atomic.Int64
+	graphqlRateLimitRemaining atomic.Int64
+	graphqlRateLimitLimit     atomic.Int64
 }
 
 // Option configures a Client
@@ -99,6 +104,10 @@ func NewClient(token string, opts ...Option) *Client {
 	for _, opt := range opts {
 		opt(c)
 	}
+	c.coreRateLimitRemaining.Store(-1)
+	c.coreRateLimitLimit.Store(-1)
+	c.graphqlRateLimitRemaining.Store(-1)
+	c.graphqlRateLimitLimit.Store(-1)
 	if c.httpClient.CheckRedirect == nil {
 		cloned := *c.httpClient
 		cloned.CheckRedirect = sameOriginRedirect
@@ -257,14 +266,14 @@ func IsNotFound(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
 }
 
-// IsTransientError reports whether err looks like a temporary transport, 5xx, or rate-limit failure
-func IsTransientError(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, errCrossOriginRedirect) {
+// IsRateLimitError reports whether err indicates a primary or secondary GitHub rate limit
+func IsRateLimitError(err error) bool {
+	if err == nil {
 		return false
 	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
-		if apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode >= http.StatusInternalServerError {
+		if apiErr.StatusCode == http.StatusTooManyRequests {
 			return true
 		}
 		if apiErr.StatusCode == http.StatusForbidden {
@@ -277,12 +286,35 @@ func IsTransientError(err error) bool {
 	var gqlErr *GraphQLError
 	if errors.As(err, &gqlErr) {
 		for _, typ := range gqlErr.Types {
-			if strings.EqualFold(typ, "RATE_LIMITED") || strings.EqualFold(typ, "SERVICE_UNAVAILABLE") || strings.EqualFold(typ, "INTERNAL") {
+			if strings.EqualFold(typ, "RATE_LIMITED") {
 				return true
 			}
 		}
 		for _, msg := range gqlErr.Messages {
 			if strings.Contains(strings.ToLower(msg), "rate limit") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsTransientError reports whether err looks like a temporary transport, 5xx, or rate-limit failure
+func IsTransientError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, errCrossOriginRedirect) {
+		return false
+	}
+	if IsRateLimitError(err) {
+		return true
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode >= http.StatusInternalServerError
+	}
+	var gqlErr *GraphQLError
+	if errors.As(err, &gqlErr) {
+		for _, typ := range gqlErr.Types {
+			if strings.EqualFold(typ, "SERVICE_UNAVAILABLE") || strings.EqualFold(typ, "INTERNAL") {
 				return true
 			}
 		}
@@ -364,6 +396,7 @@ func (c *Client) doWithRetry(ctx context.Context, method, rawURL string, reqBody
 		}
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 		_ = resp.Body.Close()
+		c.recordRateLimit(rawURL, resp.Header)
 		if readErr != nil {
 			return nil, resp.Header, fmt.Errorf("failed to read response body: %w", readErr)
 		}
@@ -397,6 +430,59 @@ func (c *Client) doWithRetry(ctx context.Context, method, rawURL string, reqBody
 		}
 	}
 	return nil, nil, fmt.Errorf("request %s %s exhausted retries", method, rawURL)
+}
+
+// RateLimitSnapshot holds the last observed X-RateLimit-Remaining and X-RateLimit-Limit headers.
+// Negative values indicate no response has been observed yet for that resource.
+type RateLimitSnapshot struct {
+	CoreRemaining    int
+	CoreLimit        int
+	GraphQLRemaining int
+	GraphQLLimit     int
+}
+
+func (c *Client) recordRateLimit(rawURL string, hdr http.Header) {
+	if hdr == nil {
+		return
+	}
+	resource := strings.ToLower(strings.TrimSpace(hdr.Get("X-RateLimit-Resource")))
+	if resource == "" {
+		if rawURL == c.graphqlURL {
+			resource = "graphql"
+		} else {
+			resource = "core"
+		}
+	}
+	if rawRem := strings.TrimSpace(hdr.Get("X-RateLimit-Remaining")); rawRem != "" {
+		if rem, err := strconv.ParseInt(rawRem, 10, 64); err == nil && rem >= 0 {
+			switch resource {
+			case "core":
+				c.coreRateLimitRemaining.Store(rem)
+			case "graphql":
+				c.graphqlRateLimitRemaining.Store(rem)
+			}
+		}
+	}
+	if rawLim := strings.TrimSpace(hdr.Get("X-RateLimit-Limit")); rawLim != "" {
+		if lim, err := strconv.ParseInt(rawLim, 10, 64); err == nil && lim > 0 {
+			switch resource {
+			case "core":
+				c.coreRateLimitLimit.Store(lim)
+			case "graphql":
+				c.graphqlRateLimitLimit.Store(lim)
+			}
+		}
+	}
+}
+
+// RateLimitStatus returns the last observed rate-limit headers for core REST and GraphQL APIs
+func (c *Client) RateLimitStatus() RateLimitSnapshot {
+	return RateLimitSnapshot{
+		CoreRemaining:    int(c.coreRateLimitRemaining.Load()),
+		CoreLimit:        int(c.coreRateLimitLimit.Load()),
+		GraphQLRemaining: int(c.graphqlRateLimitRemaining.Load()),
+		GraphQLLimit:     int(c.graphqlRateLimitLimit.Load()),
+	}
 }
 
 func (c *Client) doJSON(ctx context.Context, method, rawURL string, reqBody, out any) (http.Header, error) {
@@ -710,14 +796,16 @@ type HeadRefForcePush struct {
 
 // MergeQueueEntry represents an entry from GraphQL repository.mergeQueue.entries
 type MergeQueueEntry struct {
-	Position      int
-	State         string
-	HeadCommitOID string
-	BaseCommitOID string
-	PRNumber      int
-	PRNodeID      string
-	PRHeadRefOID  string
-	PRState       string
+	Position              int
+	State                 string
+	EnqueuedAt            time.Time
+	HeadCommitOID         string
+	HeadCommitCommittedAt time.Time
+	BaseCommitOID         string
+	PRNumber              int
+	PRNodeID              string
+	PRHeadRefOID          string
+	PRState               string
 }
 
 // OpenPullRequestSummary is a lightweight summary returned by GraphQL open PR sweeps
@@ -1428,7 +1516,8 @@ func (c *Client) ListMergeQueueEntries(ctx context.Context, owner, repo, branch 
 					nodes {
 						position
 						state
-						headCommit { oid }
+						enqueuedAt
+						headCommit { oid committedDate }
 						baseCommit { oid }
 						pullRequest { id number headRefOid state }
 					}
@@ -1452,8 +1541,10 @@ func (c *Client) ListMergeQueueEntries(ctx context.Context, owner, repo, branch 
 						Nodes []struct {
 							Position   int    `json:"position"`
 							State      string `json:"state"`
+							EnqueuedAt string `json:"enqueuedAt"`
 							HeadCommit *struct {
-								OID string `json:"oid"`
+								OID           string `json:"oid"`
+								CommittedDate string `json:"committedDate"`
 							} `json:"headCommit"`
 							BaseCommit *struct {
 								OID string `json:"oid"`
@@ -1484,8 +1575,18 @@ func (c *Client) ListMergeQueueEntries(ctx context.Context, owner, repo, branch 
 				Position: n.Position,
 				State:    n.State,
 			}
+			if n.EnqueuedAt != "" {
+				if t, err := time.Parse(time.RFC3339, n.EnqueuedAt); err == nil {
+					e.EnqueuedAt = t
+				}
+			}
 			if n.HeadCommit != nil {
 				e.HeadCommitOID = n.HeadCommit.OID
+				if n.HeadCommit.CommittedDate != "" {
+					if t, err := time.Parse(time.RFC3339, n.HeadCommit.CommittedDate); err == nil {
+						e.HeadCommitCommittedAt = t
+					}
+				}
 			}
 			if n.BaseCommit != nil {
 				e.BaseCommitOID = n.BaseCommit.OID
