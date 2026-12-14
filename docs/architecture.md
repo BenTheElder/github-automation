@@ -15,7 +15,7 @@ We split PR automation and repository administration across three roles so no si
 
 Each GitHub organization runs its own dedicated GitHub Apps. App private keys are never shared across organizations.
 
-- `nudge-bot` (doorbell App): holds only `actions: write` (plus mandatory `metadata: read`), webhooks disabled, installed solely on that org's `automation-runner` repository. Stored in org secrets `AUTOMATION_NUDGE_CLIENT_ID` and `AUTOMATION_NUDGE_PRIVATE_KEY` with `selected` visibility limited to enrolled active public repositories (never `automation-runner`, `github-admin`, `github-automation`, excluded repos, or private repos).
+- `nudge-bot` (doorbell App): holds only `actions: write` (plus mandatory `metadata: read`), webhooks disabled, installed solely on that org's `automation-runner` repository. Stored in org secrets `AUTOMATION_NUDGE_CLIENT_ID` and `AUTOMATION_NUDGE_PRIVATE_KEY` with `selected` visibility limited to active public repositories enrolled in `repos.json` (never `automation-runner`, `github-admin`, `github-automation`, unenrolled repos, or private repos).
 - `owners-bot`: stored only in `automation-runner`'s `main`-only `owners-bot` environment. Mints single-repository installation tokens scoped to `checks: write`, `contents: read`, `pull_requests: read`, and `merge_queues: read` (plus a read-only `metadata: read` token for listing installation repositories during sweeps).
 - `merge-bot`: stored only in `automation-runner`'s `main`-only `merge-bot` environment. Mints single-repository installation tokens scoped to `contents: write`, `merge_queues: write`, `pull_requests: write`, `issues: write`, and `checks: read`. GitHub requires `contents: write` for `enqueuePullRequest`. `merge-bot` intentionally omits `workflows: write`, so fork PRs modifying `.github/workflows/*` require a maintainer with Write access to enqueue manually.
 - Local target-repository `GITHUB_TOKEN`: used by `pr-gate.yaml` (`contents: read`, `pull-requests: write`, `issues: read`, `actions: write`) and `retest.yaml` (`contents: read`, `pull-requests: read`, `actions: write`). No org or App secrets are exposed to `pr-gate` or `retest`.
@@ -25,18 +25,18 @@ Each GitHub organization runs its own dedicated GitHub Apps. App private keys ar
 
 ### Doorbell Hint Boundary
 
-Target repositories never hold `owners-bot` or `merge-bot` credentials. When an event happens on a target repository (`pull_request_target`, `merge_group`, `workflow_run`, `issue_comment`, or `push` to active `OWNERS`), `automation-nudge.yaml` calls `nudge.yaml@v1`, which mints a short-lived `actions: write` token scoped to `automation-runner` and sends a `workflow_dispatch` hint to `reconcile.yaml` on `main`.
+Target repositories never hold `owners-bot` or `merge-bot` credentials. When an event happens on a target repository (`pull_request_target`, `merge_group`, `workflow_run`, `issue_comment`, or `push` to active `OWNERS`), `automation-nudge.yaml` calls `nudge.yaml@v1`, which mints a short-lived `actions: write` token scoped to `automation-runner` and sends a `workflow_dispatch` hint to `reconcile.yaml` on `main`. A separate `automation-sweep-nudge.yaml` workflow runs `on: schedule` (`17 7 * * *`) and calls `nudge.yaml@v1` to check whether `sweep.yaml` already has an active or recent (<20h) `sweep (0s)` run and dispatch `sweep.yaml` (`since=0s`) if not.
 
 `automation-runner` treats every dispatch input as untrusted:
 
 - Both `reconcile.yaml` and `sweep.yaml` callers and every job inside `runner-reconcile.yaml` and `runner-sweep.yaml` enforce `github.ref == 'refs/heads/main' && github.run_attempt == 1`, preventing replay of old runs at stale `repos.json` or workflow commits.
-- `runner-config resolve` validates the target repository and inputs against `repos.json` checked out from live `refs/heads/main`, always rejecting the runner repo itself, `github-admin`, `github-automation`, and any repository in `exclude`.
+- `runner-config resolve` validates the target repository and inputs against `repos.json` checked out from live `refs/heads/main`, rejecting the runner repo itself, `github-admin`, `github-automation`, and any repository not explicitly enrolled in `repos.json` before any App token is minted.
 - `owners-check` and `merge-queue` call `GET /repos/{owner}/{repo}` to reject private, archived, disabled, or renamed/aliased repositories before reading pull requests, then re-derive all PR files, reviews, `OWNERS` trees (from live `refs/heads/<base_ref>`), `base_ref_changed` timelines, and merge-queue state directly from GitHub.
 - `owners-check` does not publish a fail-closed Check Run until a target SHA is confirmed to belong to an open managed PR or active merge-queue entry, so forged dispatch hints cannot overwrite unrelated Check Runs.
 
 ### Release And Runner Supply-Chain Boundary
 
-- `.github/workflows/release.yaml` validates that `github.ref` matches `refs/tags/vX.Y.Z` and that `github.sha` is an ancestor of `refs/heads/main`, checks out `github.sha` directly, builds a static `linux/amd64` binary with `-trimpath -buildvcs=false`, and publishes it into an immutable GitHub Release.
+- `.github/workflows/release.yaml` validates that `github.ref` matches `refs/tags/vX.Y.Z` and that `github.sha` is an ancestor of `refs/heads/main`, checks out `github.sha` directly, builds a static `linux/amd64` binary with `-trimpath -buildvcs=false -ldflags="-s -w"`, and publishes it into an immutable GitHub Release.
 - `automation-runner` pins `uses:` to a 40-character lowercase commit SHA together with `binary_tag`, `binary_sha256`, and `owners_app_id`. Runtime jobs download the release binary into a fresh directory under `RUNNER_TEMP`, check it is a regular non-symlink file matching `binary_sha256`, and `chmod 0500` it before invoking `runner-config` or minting any App token.
 - `examples/caller-workflows/runner-verify.yaml` runs on PRs and pushes to `automation-runner` `main`. It rejects extra workflow files and duplicate YAML keys (including YAML 1.1 `on:` vs `"on":`), validates trigger/permission/secret/guard invariants, confirms `refs/tags/<binary_tag>` peels to the pinned SHA on `origin/main`, checks the published release asset digest, rebuilds the pinned commit from source to reproduce `binary_sha256`, and runs `runner-config validate`.
 
@@ -81,7 +81,7 @@ Target repositories in both `agent-substrate` and `agent-substrate-plugins` refe
 
 ### 3. `owners-bot` And `merge-bot` Installation Scope (`selected` vs `All repositories`)
 
-Installing `owners-bot` and `merge-bot` on `selected` repositories enforces isolation at GitHub's layer so reserved infra repositories (`automation-runner`, `github-admin`, `github-automation`), excluded repositories, and private repositories cannot mint installation tokens at all. Installing on `All repositories` avoids per-repo install clicks, but leaves `automation-runner`'s `repos.json` check and infra-repo `protect-main` rulesets as the barrier, lets an excluded repo's admin bypass name-based `exclude` by renaming it, and exposes a private-repository name oracle in public runner logs (dispatching a guessed private repo name logs a refusal after token minting rather than failing at token minting). Note that GitHub's `PUT`/`DELETE /user/installations/{id}/repositories/{repo_id}` endpoints reject GitHub App installation tokens (`403`), so automating `selected` installs requires an org-admin user token or PAT run outside unattended CI.
+Installing `owners-bot` and `merge-bot` on `selected` repositories enforces isolation at GitHub's layer so reserved infra repositories (`automation-runner`, `github-admin`, `github-automation`), unenrolled repositories, and private repositories cannot mint installation tokens at all, but requires manual UI clicks or an org-admin user token or PAT for every onboarded repository (`PUT`/`DELETE /user/installations/{id}/repositories/{repo_id}` rejects GitHub App installation tokens with `403`). Keeping both Apps on `All repositories` with `repos.json` as an explicit opt-in allowlist avoids per-repo install clicks, eliminates the private-repository name oracle (unlisted repositories fail in `runner-config resolve` before minting any token), and prevents unenrolled or renamed repositories from being swept. Under `All repositories`, `repos.json`, `runner-verify.yaml`, and strict `CODEOWNERS` and `protect-main` rulesets on the infrastructure repositories are the isolation barrier against the Apps acting on unlisted repositories.
 
 ### 4. Public Trigger Spam And Shared Rate Limits
 
@@ -101,7 +101,13 @@ GitHub attaches Check Runs to `(commit_sha, check_name)` instead of `(PR, base_r
 
 ### 7. GitHub 60-Day Scheduled Workflow Auto-Disable
 
-On public repositories, GitHub automatically disables `on: schedule` workflows (`sweep.yaml` on `automation-runner`) if the repository receives no git commits for 60 days (`workflow_dispatch` runs of `reconcile.yaml` do not reset the timer). Real-time reconciles keep working, so backup sweeps would stop silently unless checked. Check `sweep.yaml` workflow state (`disabled_inactivity`) periodically in org drift audits.
+On public repositories, GitHub automatically disables `on: schedule` workflows after 60 days without git commits (`disabled_inactivity`), disabling the entire workflow file (including any `workflow_dispatch` or PR triggers in that file). Both `automation-runner` and target repositories avoid this:
+
+- `automation-runner/sweep.yaml` is `workflow_dispatch`-only (no `on: schedule`, `concurrency: { group: sweep-${{ inputs.since }}, cancel-in-progress: false }`), so it never becomes `disabled_inactivity` and burst dispatches collapse before minting tokens without cancelling `reconcile.yaml` runs.
+- Daily full `0s` sweeps are driven by a separate `automation-sweep-nudge.yaml` (`17 7 * * *`) workflow on enrolled repositories, kept separate from `automation-nudge.yaml` so 60-day inactivity on a dormant repo only pauses its daily cron without disabling PR, review, comment, or `merge_group` nudges. `nudge.yaml` staggers per repo and deduplicates to one `sweep (0s)` per 20 hours, so daily sweeps stay active as long as any enrolled repository receives a commit within 60 days.
+- Catch-up sweeps on PR activity are checked in `runner-reconcile.yaml`'s `resolve` job (`permissions: { actions: read }`, zero secrets) and dispatched by the isolated zero-secret `sweep-fallback` job (`permissions: { actions: write }`, while `owners-check` and `merge-queue` explicitly set `permissions: {}`) when no active or recent (<30m) `sweep.yaml` run exists (`since=45m` for 30-40m staleness, `since=0s` after >40m quiet periods).
+
+If every enrolled repository in an organization goes 60 days without a commit, daily sweeps pause until a commit arrives, while PR events on any enrolled repository continue firing `automation-nudge.yaml` and triggering catch-up sweeps via `sweep-fallback`.
 
 ### 8. Single-Maintainer Edits On Another Author's PR
 

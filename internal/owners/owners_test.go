@@ -47,6 +47,17 @@ func TestParse(t *testing.T) {
 			noParent:  true,
 		},
 		{
+			name:      "doc markers inline comments quoted handles and indent zero lists",
+			yaml:      "# header\n--- # start\napprovers: # root\n- \"BenTheElder\" # lead\n- 'Alice'\nreviewers: [Bob, \"Carol\"] # inline\noptions: {}\n... # end\n# trailing comment\n",
+			approvers: []string{"alice", "bentheelder"},
+			reviewers: []string{"bob", "carol"},
+		},
+		{
+			name:      "crlf line endings and empty flow lists",
+			yaml:      "approvers:\r\n  - alice\r\nreviewers: []\r\noptions:\r\n  no_parent_owners: false # explicit\r\n",
+			approvers: []string{"alice"},
+		},
+		{
 			name: "empty comments only",
 			yaml: "# nothing here\n",
 		},
@@ -83,6 +94,126 @@ func TestParse(t *testing.T) {
 		{
 			name:    "multi document yaml rejected",
 			yaml:    "approvers:\n  - alice\n---\napprovers:\n  - bob\n",
+			wantErr: true,
+		},
+		{
+			name:    "second leading doc marker rejected",
+			yaml:    "---\n---\napprovers:\n  - alice\n",
+			wantErr: true,
+		},
+		{
+			name:    "content after doc end marker rejected",
+			yaml:    "approvers:\n  - alice\n...\nreviewers:\n  - bob\n",
+			wantErr: true,
+		},
+		{
+			name:    "duplicate top-level key rejected",
+			yaml:    "approvers:\n  - alice\napprovers:\n  - bob\n",
+			wantErr: true,
+		},
+		{
+			name:    "duplicate option rejected",
+			yaml:    "options:\n  no_parent_owners: false\n  no_parent_owners: true\napprovers:\n  - alice\n",
+			wantErr: true,
+		},
+		{
+			name:    "unknown option rejected",
+			yaml:    "options:\n  ignore_dirs: true\napprovers:\n  - alice\n",
+			wantErr: true,
+		},
+		{
+			name:    "yaml 1.1 boolean rejected",
+			yaml:    "options:\n  no_parent_owners: yes\napprovers:\n  - alice\n",
+			wantErr: true,
+		},
+		{
+			name:    "yaml anchor rejected",
+			yaml:    "approvers: &a\n  - alice\nreviewers: *a\n",
+			wantErr: true,
+		},
+		{
+			name:    "tab indentation rejected",
+			yaml:    "approvers:\n\t- alice\n",
+			wantErr: true,
+		},
+		{
+			name:    "inconsistent list indentation rejected",
+			yaml:    "approvers:\n  - alice\n    - bob\n",
+			wantErr: true,
+		},
+		{
+			name:    "block items after flow list rejected",
+			yaml:    "approvers: [alice]\n  - bob\n",
+			wantErr: true,
+		},
+		{
+			name:    "trailing comma in flow list rejected",
+			yaml:    "approvers: [alice,]\n",
+			wantErr: true,
+		},
+		{
+			name:    "unterminated quote rejected",
+			yaml:    "approvers:\n  - \"alice\n",
+			wantErr: true,
+		},
+		{
+			name:    "trailing text after quoted handle rejected",
+			yaml:    "approvers:\n  - \"alice\"bob\n",
+			wantErr: true,
+		},
+		{
+			name:    "nul byte rejected",
+			yaml:    "approvers:\n  - alice\x00\n",
+			wantErr: true,
+		},
+		{
+			name:    "bare cr rejected",
+			yaml:    "approvers:\r  - alice\r",
+			wantErr: true,
+		},
+		{
+			name:    "vertical tab around no_parent_owners rejected",
+			yaml:    "options:\n  no_parent_owners: \vtrue\napprovers:\n  - alice\n",
+			wantErr: true,
+		},
+		{
+			name:    "nbsp around no_parent_owners rejected",
+			yaml:    "options:\n  no_parent_owners: true\u00a0\napprovers:\n  - alice\n",
+			wantErr: true,
+		},
+		{
+			name:    "escape control char in comment rejected",
+			yaml:    "# ok\x1b[31m\napprovers:\n  - alice\n",
+			wantErr: true,
+		},
+		{
+			name:    "bidi override in comment rejected",
+			yaml:    "# \u202ecomment\napprovers:\n  - alice\n",
+			wantErr: true,
+		},
+		{
+			name:    "unicode line separator in comment rejected",
+			yaml:    "options: # x\u2028  no_parent_owners: true\napprovers:\n  - alice\n",
+			wantErr: true,
+		},
+		{
+			name:    "unicode paragraph separator in comment rejected",
+			yaml:    "# \u2029approvers:\napprovers:\n  - alice\n",
+			wantErr: true,
+		},
+		{
+			name:    "tab after dash rejected",
+			yaml:    "approvers:\n  -\talice\n",
+			wantErr: true,
+		},
+		{
+			name:    "unquoted null handle rejected",
+			yaml:    "approvers:\n  - null\n",
+			wantErr: true,
+		},
+		{
+			name:    "unquoted Null in flow list rejected",
+			yaml:    "approvers: [alice, Null]\n",
 			wantErr: true,
 		},
 		{
@@ -142,6 +273,8 @@ func TestTreeApproversForPath(t *testing.T) {
 		{file: "pkg/net/OWNERS", want: []string{"roota", "rootb"}},
 		{file: "pkg/net/OWNERS/file.go", want: []string{"roota", "rootb"}},
 		{file: "plugins/isolated/OWNERS", want: []string{"roota", "rootb"}},
+		{file: "OWNERS_ALIASES", want: []string{"roota", "rootb"}},
+		{file: "OWNERS_ALIASES/file.go", want: []string{"roota", "rootb"}},
 		// all paths under .github always require root OWNERS only
 		{file: ".github/workflows/pr.yaml", want: []string{"roota", "rootb"}},
 		{file: ".github/CODEOWNERS", want: []string{"roota", "rootb"}},
@@ -509,6 +642,80 @@ func TestLoadFromBranchModeAndAncestorScoping(t *testing.T) {
 		}
 		if _, err := LoadFromLocalDir(dir); err != nil {
 			t.Fatalf("expected directory named OWNERS to be skipped, got %v", err)
+		}
+	})
+
+	t.Run("rejects root OWNERS_ALIASES while ignoring subdirectory and vendored OWNERS_ALIASES", func(t *testing.T) {
+		r := &fakeRepoReader{
+			sha: "abc",
+			entries: []gh.TreeEntry{
+				{Path: "OWNERS", Type: "blob", Mode: "100644"},
+				{Path: "OWNERS_ALIASES", Type: "blob", Mode: "100644"},
+			},
+			files: map[string][]byte{
+				"OWNERS": []byte("approvers:\n  - root\n"),
+			},
+		}
+		if _, _, err := LoadFromBranch(context.Background(), r, "o", "r", "main", []string{"README.md"}); err == nil {
+			t.Fatal("expected root OWNERS_ALIASES to fail closed on scoped load")
+		}
+		if _, _, err := LoadFromBranch(context.Background(), r, "o", "r", "main", nil); err == nil {
+			t.Fatal("expected root OWNERS_ALIASES to fail closed on full load")
+		}
+
+		// subdirectory and vendored OWNERS_ALIASES are ignored (matching Prow)
+		rv := &fakeRepoReader{
+			sha: "abc",
+			entries: []gh.TreeEntry{
+				{Path: "OWNERS", Type: "blob", Mode: "100644"},
+				{Path: "testdata/OWNERS_ALIASES", Type: "blob", Mode: "100644"},
+				{Path: "vendor/k8s.io/client-go/OWNERS_ALIASES", Type: "blob", Mode: "100644"},
+			},
+			files: map[string][]byte{
+				"OWNERS": []byte("approvers:\n  - root\n"),
+			},
+		}
+		if _, _, err := LoadFromBranch(context.Background(), rv, "o", "r", "main", nil); err != nil {
+			t.Fatalf("expected non-root OWNERS_ALIASES to be ignored, got %v", err)
+		}
+
+		// truncated tree rejects root OWNERS_ALIASES
+		rt := &fakeRepoReader{
+			sha:       "abc",
+			truncated: true,
+			dirTrees: map[string][]gh.TreeEntry{
+				"abc": {
+					{Path: "OWNERS", Type: "blob", Mode: "100644", SHA: "b-root"},
+					{Path: "OWNERS_ALIASES", Type: "blob", Mode: "100644", SHA: "b-alias"},
+				},
+			},
+			files: map[string][]byte{
+				"OWNERS": []byte("approvers:\n  - root\n"),
+			},
+		}
+		if _, _, err := LoadFromBranch(context.Background(), rt, "o", "r", "main", []string{"README.md"}); err == nil {
+			t.Fatal("expected truncated tree with root OWNERS_ALIASES to fail closed")
+		}
+
+		// LoadFromLocalDir ignores subdirectory OWNERS_ALIASES and rejects root OWNERS_ALIASES
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "OWNERS"), []byte("approvers:\n  - root\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "testdata"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "testdata", "OWNERS_ALIASES"), []byte("aliases:\n  leads:\n    - root\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadFromLocalDir(dir); err != nil {
+			t.Fatalf("expected subdirectory OWNERS_ALIASES in LoadFromLocalDir to be ignored, got %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "OWNERS_ALIASES"), []byte("aliases:\n  leads:\n    - root\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadFromLocalDir(dir); err == nil {
+			t.Fatal("expected LoadFromLocalDir with root OWNERS_ALIASES to fail closed")
 		}
 	})
 }
