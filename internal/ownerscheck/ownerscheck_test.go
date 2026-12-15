@@ -17,6 +17,7 @@ package ownerscheck
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -42,8 +43,11 @@ type fakeClient struct {
 	openBySHAErr          error
 	openBySHACalls        int
 	matchingRefs          []gh.GitRef
+	matchingRefsSeq       [][]gh.GitRef
+	matchingRefsCalls     int
 	matchingRefsErr       error
 	lastMatchingRefPrefix string
+	listTreeNonRecCalls   int
 	files                 map[int][]gh.PullRequestFile
 	reviews               map[int][]gh.Review
 	baseRefChanged        map[int]time.Time
@@ -73,6 +77,10 @@ type fakeClient struct {
 	gqlLimit              int
 	gqlRemKnown           bool
 	mqEntriesByBranch     map[string][]gh.MergeQueueEntry
+	mqEntriesSeq          [][]gh.MergeQueueEntry
+	mqEntriesCalls        int
+	filesSeq              map[int][][]gh.PullRequestFile
+	filesCalls            map[int]int
 }
 
 func (f *fakeClient) RateLimitStatus() gh.RateLimitSnapshot {
@@ -130,8 +138,47 @@ func (f *fakeClient) ListTree(_ context.Context, _, _, sha string) ([]gh.TreeEnt
 	}
 	return entries, false, nil
 }
-func (f *fakeClient) ListTreeNonRecursive(context.Context, string, string, string) ([]gh.TreeEntry, bool, error) {
-	return nil, false, errors.New("not implemented")
+func (f *fakeClient) ListTreeNonRecursive(_ context.Context, _, _, treeSHA string) ([]gh.TreeEntry, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listTreeNonRecCalls++
+	// Derive non-recursive directory listing from f.owners[sha] using synthetic tree SHAs "<sha>:<dir>".
+	rootSHA, dir, hasDir := strings.Cut(treeSHA, ":")
+	m, ok := f.owners[rootSHA]
+	if !ok {
+		return nil, false, nil
+	}
+	prefix := ""
+	if hasDir && dir != "" {
+		prefix = dir + "/"
+	}
+	seen := make(map[string]gh.TreeEntry)
+	for p := range m {
+		if !strings.HasPrefix(p, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(p, prefix)
+		if rest == "" {
+			continue
+		}
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			sub := rest[:slash]
+			if _, exists := seen[sub]; !exists {
+				subDir := sub
+				if prefix != "" {
+					subDir = prefix + sub
+				}
+				seen[sub] = gh.TreeEntry{Path: sub, Type: "tree", Mode: "040000", SHA: rootSHA + ":" + subDir}
+			}
+			continue
+		}
+		seen[rest] = gh.TreeEntry{Path: rest, Type: "blob", Mode: "100644", SHA: rootSHA + ":" + p}
+	}
+	out := make([]gh.TreeEntry, 0, len(seen))
+	for _, e := range seen {
+		out = append(out, e)
+	}
+	return out, false, nil
 }
 func (f *fakeClient) GetFileRaw(_ context.Context, _, _, ref, p string) ([]byte, error) {
 	f.mu.Lock()
@@ -183,11 +230,30 @@ func (f *fakeClient) ListMatchingRefs(_ context.Context, _, _, prefix string) ([
 	if f.matchingRefsErr != nil {
 		return nil, f.matchingRefsErr
 	}
+	if len(f.matchingRefsSeq) > 0 {
+		idx := f.matchingRefsCalls
+		f.matchingRefsCalls++
+		if idx >= len(f.matchingRefsSeq) {
+			idx = len(f.matchingRefsSeq) - 1
+		}
+		return slices.Clone(f.matchingRefsSeq[idx]), nil
+	}
 	return slices.Clone(f.matchingRefs), nil
 }
 func (f *fakeClient) ListPullRequestFiles(_ context.Context, _, _ string, n int) ([]gh.PullRequestFile, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if seq := f.filesSeq[n]; len(seq) > 0 {
+		if f.filesCalls == nil {
+			f.filesCalls = map[int]int{}
+		}
+		idx := f.filesCalls[n]
+		f.filesCalls[n]++
+		if idx >= len(seq) {
+			idx = len(seq) - 1
+		}
+		return seq[idx], nil
+	}
 	return f.files[n], nil
 }
 func (f *fakeClient) ListPullRequestReviews(_ context.Context, _, _ string, n int) ([]gh.Review, error) {
@@ -257,6 +323,14 @@ func (f *fakeClient) ListMergeQueueEntries(_ context.Context, _, _, branch strin
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.callOrder = append(f.callOrder, "ListMergeQueueEntries:"+branch)
+	if len(f.mqEntriesSeq) > 0 {
+		idx := f.mqEntriesCalls
+		f.mqEntriesCalls++
+		if idx >= len(f.mqEntriesSeq) {
+			idx = len(f.mqEntriesSeq) - 1
+		}
+		return f.mqEntriesSeq[idx], nil
+	}
 	if entries, ok := f.mqEntriesByBranch[branch]; ok {
 		return entries, nil
 	}
@@ -413,14 +487,16 @@ func TestOwnersCheckRules(t *testing.T) {
 		}
 	})
 
-	t.Run("OWNERS and workflow changes require root approver", func(t *testing.T) {
+	t.Run("subdirectory OWNERS allow directory approvers while root OWNERS and .github require root approver", func(t *testing.T) {
+		// .github/OWNERS and workflows still require root approver even when netowner approves
 		fc := baseFixture()
 		fc.prs[5] = &gh.PullRequest{
 			Number: 5, State: "open", User: gh.User{ID: 10, Login: "author"},
 			Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "head5"},
 			Commits: 1, ChangedFiles: 1,
 		}
-		fc.files[5] = []gh.PullRequestFile{{Filename: "pkg/net/OWNERS"}}
+		fc.files[5] = []gh.PullRequestFile{{Filename: ".github/OWNERS"}}
+		fc.owners["head5"] = map[string][]byte{".github/OWNERS": []byte("approvers:\n  - netowner\n")}
 		fc.reviews[5] = []gh.Review{{ID: 1, User: gh.User{ID: 20, Login: "netowner"}, State: "APPROVED", CommitID: "head5", SubmittedAt: "2026-12-09T01:00:00Z"}}
 
 		res, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 5})
@@ -428,13 +504,51 @@ func TestOwnersCheckRules(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if res.Approved {
-			t.Fatal("expected subdirectory OWNERS edit to require root approver")
+			t.Fatal("expected .github/OWNERS edit to require root approver")
 		}
 		if len(fc.created) != 1 || fc.created[0].Status != "queued" || fc.created[0].Output.Title != evaluatingTitle {
 			t.Fatalf("expected PR head check to start queued as %q, got %+v", evaluatingTitle, fc.created)
 		}
 		if len(fc.updated) != 1 || fc.updated[0].Status != "queued" || fc.updated[0].Conclusion != "" || fc.updated[0].StartedAt == "" {
 			t.Fatalf("expected unapproved PR to stay queued with refreshed started_at, got %+v", fc.updated)
+		}
+
+		// valid subdirectory OWNERS addition/edit can be approved by directory approver (netowner)
+		fcSub := baseFixture()
+		fcSub.prs[6] = &gh.PullRequest{
+			Number: 6, State: "open", User: gh.User{ID: 10, Login: "author"},
+			Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "head6"},
+			Commits: 1, ChangedFiles: 1,
+		}
+		fcSub.files[6] = []gh.PullRequestFile{{Filename: "pkg/net/sub/OWNERS"}}
+		fcSub.owners["head6"] = map[string][]byte{"pkg/net/sub/OWNERS": []byte("approvers:\n  - subowner\n")}
+		fcSub.reviews[6] = []gh.Review{{ID: 1, User: gh.User{ID: 20, Login: "netowner"}, State: "APPROVED", CommitID: "head6", SubmittedAt: "2026-12-09T01:00:00Z"}}
+
+		resSub, err := Run(context.Background(), fcSub, Options{Owner: "o", Repo: "r", PRNumber: 6})
+		if err != nil || !resSub.Approved {
+			t.Fatalf("expected valid subdirectory OWNERS edit approved by directory approver, res=%+v err=%v", resSub, err)
+		}
+
+		// invalid subdirectory OWNERS syntax at PR head publishes completed/failure without failing Run/RunSweep
+		fcBad := baseFixture()
+		fcBad.prs[7] = &gh.PullRequest{
+			Number: 7, State: "open", User: gh.User{ID: 10, Login: "author"},
+			Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "head7"},
+			Commits: 1, ChangedFiles: 1,
+		}
+		fcBad.files[7] = []gh.PullRequestFile{{Filename: "pkg/net/OWNERS"}}
+		fcBad.owners["head7"] = map[string][]byte{"pkg/net/OWNERS": []byte("emeritus_approvers:\n  - netowner\n")}
+		fcBad.reviews[7] = []gh.Review{{ID: 1, User: gh.User{ID: 20, Login: "netowner"}, State: "APPROVED", CommitID: "head7", SubmittedAt: "2026-12-09T01:00:00Z"}}
+
+		resBad, err := Run(context.Background(), fcBad, Options{Owner: "o", Repo: "r", PRNumber: 7})
+		if err != nil {
+			t.Fatalf("expected deterministic invalid OWNERS to return nil error (avoiding sweep failure), got %v", err)
+		}
+		if resBad.Approved || !resBad.ValidationFailed {
+			t.Fatalf("expected invalid OWNERS to block approval with ValidationFailed=true, got %+v", resBad)
+		}
+		if len(fcBad.updated) != 1 || fcBad.updated[0].Status != "completed" || fcBad.updated[0].Conclusion != "failure" || fcBad.updated[0].Output.Title != "Invalid OWNERS file" {
+			t.Fatalf("expected invalid OWNERS check run to finish completed/failure, got %+v", fcBad.updated)
 		}
 	})
 
@@ -773,12 +887,12 @@ func TestOwnersCheckRules(t *testing.T) {
 			t.Fatalf("expected full sweep (since=0) to reuse ListOpenPullRequests without calling ListOpenPullRequestsByHeadSHA, got %d calls", fc.openBySHACalls)
 		}
 
-		// incremental sweep (since > 0) still queries ListOpenPullRequestsByHeadSHA for older siblings
+		// incremental sweep (since > 0) reuses the full open-PR snapshot without N+1 ListOpenPullRequestsByHeadSHA calls
 		if _, err := RunSweep(context.Background(), fc, Options{Owner: "o", Repo: "r", OwnersAppID: 777}, 30*time.Minute); err == nil {
 			t.Fatal("expected joined error from badsha on incremental sweep")
 		}
-		if fc.openBySHACalls != 2 {
-			t.Fatalf("expected incremental sweep (since>0) to call ListOpenPullRequestsByHeadSHA twice, got %d", fc.openBySHACalls)
+		if fc.openBySHACalls != 0 {
+			t.Fatalf("expected incremental sweep (since>0) to reuse ListOpenPullRequests with 0 ListOpenPullRequestsByHeadSHA calls, got %d", fc.openBySHACalls)
 		}
 
 		// non-dry-run sweep requires OwnersAppID > 0; dry-run allows 0
@@ -994,6 +1108,7 @@ func TestMergeGroupVerification(t *testing.T) {
 			Commits: 1, ChangedFiles: 1,
 		}
 		fc.files[1] = []gh.PullRequestFile{{Filename: "pkg/net/OWNERS"}}
+		fc.owners["pr1"] = map[string][]byte{"pkg/net/OWNERS": []byte("approvers:\n  - newnetowner\n")}
 		fc.reviews[1] = []gh.Review{{ID: 1, User: gh.User{ID: 30, Login: "rootowner"}, State: "APPROVED", CommitID: "pr1"}}
 
 		fc.prs[2] = &gh.PullRequest{
@@ -1077,6 +1192,7 @@ func TestMergeGroupVerification(t *testing.T) {
 		_, err := Run(context.Background(), fc, Options{
 			Owner: "o", Repo: "r", BaseRef: "main",
 			MergeGroupHead: "mystery",
+			sleepFn:        func(context.Context, time.Duration) error { return nil },
 		})
 		if err == nil {
 			t.Fatal("expected error on unmapped merge_group commit")
@@ -1858,6 +1974,218 @@ func TestRunSweepRateLimitGuard(t *testing.T) {
 		v, err := fc.do(context.Background(), "k", func() (string, error) { return "ok", nil }, func(s string) string { return s })
 		if err != nil || v != "ok" {
 			t.Fatalf("expected clean retry after panic, got v=%q err=%v", v, err)
+		}
+	})
+}
+
+func TestV015ReliabilityFixes(t *testing.T) {
+	t.Run("runMergeGroup retries when GraphQL mergeQueue entries lag behind git ref", func(t *testing.T) {
+		fc := baseFixture()
+		fc.prs[1] = &gh.PullRequest{
+			Number: 1, State: "open", User: gh.User{ID: 10},
+			Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "pr1"},
+			Commits: 1, ChangedFiles: 1,
+		}
+		fc.files[1] = []gh.PullRequestFile{{Filename: "pkg/net/dial.go"}}
+		fc.reviews[1] = []gh.Review{{ID: 1, User: gh.User{ID: 20, Login: "netowner"}, State: "APPROVED", CommitID: "pr1"}}
+		fc.cmp = &gh.Comparison{
+			Status: "ahead", TotalCommits: 1,
+			Commits: []gh.Commit{{SHA: "mg1", Parents: []gh.CommitRef{{SHA: "livebase111"}}}},
+		}
+		fc.commitFiles = map[string][]gh.PullRequestFile{"mg1": {{Filename: "pkg/net/dial.go"}}}
+		fc.matchingRefs = []gh.GitRef{mkGitRef("refs/heads/gh-readonly-queue/main/pr-1-mg1", "mg1")}
+		fc.mqEntriesSeq = [][]gh.MergeQueueEntry{
+			nil, // initial GraphQL lag
+			{{HeadCommitOID: "mg1", PRNumber: 1, PRHeadRefOID: "pr1"}},
+		}
+		res, err := Run(context.Background(), fc, Options{
+			Owner: "o", Repo: "r", BaseRef: "main", MergeGroupHead: "mg1",
+			sleepFn: func(context.Context, time.Duration) error { return nil },
+		})
+		if err != nil || !res.Approved {
+			t.Fatalf("expected lagged merge group to recover on retry, res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("ChangedFiles mismatch retries via evaluatePRWithRetry", func(t *testing.T) {
+		fc := baseFixture()
+		fc.prs[1] = &gh.PullRequest{
+			Number: 1, State: "open", User: gh.User{ID: 10},
+			Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "pr1"},
+			Commits: 1, ChangedFiles: 1,
+		}
+		fc.filesSeq = map[int][][]gh.PullRequestFile{
+			1: {nil, {{Filename: "pkg/net/dial.go"}}},
+		}
+		fc.reviews[1] = []gh.Review{{ID: 1, User: gh.User{ID: 20, Login: "netowner"}, State: "APPROVED", CommitID: "pr1"}}
+		res, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 1, DryRun: true})
+		if err != nil || !res.Approved {
+			t.Fatalf("expected transient ChangedFiles mismatch to retry and succeed, res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("closing sibling PR mid-evaluation does not fail shared head SHA", func(t *testing.T) {
+		fc := baseFixture()
+		fc.openBySHA["shared"] = []int{1, 2}
+		fc.prs[1] = &gh.PullRequest{
+			Number: 1, State: "open", User: gh.User{ID: 10},
+			Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "shared"},
+			Commits: 1, ChangedFiles: 1,
+		}
+		fc.prSeq = map[int][]*gh.PullRequest{
+			2: {
+				{Number: 2, State: "open", User: gh.User{ID: 99}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "shared"}, Commits: 1, ChangedFiles: 1},
+				{Number: 2, State: "closed", User: gh.User{ID: 99}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "shared"}, Commits: 1, ChangedFiles: 1},
+				{Number: 2, State: "closed", User: gh.User{ID: 99}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "shared"}, Commits: 1, ChangedFiles: 1},
+				{Number: 2, State: "closed", User: gh.User{ID: 99}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "shared"}, Commits: 1, ChangedFiles: 1},
+			},
+		}
+		fc.files[1] = []gh.PullRequestFile{{Filename: "pkg/net/dial.go"}}
+		fc.files[2] = []gh.PullRequestFile{{Filename: "pkg/net/dial.go"}}
+		fc.reviews[1] = []gh.Review{{ID: 1, User: gh.User{ID: 20, Login: "netowner"}, State: "APPROVED", CommitID: "shared"}}
+		res, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", HeadSHA: "shared", ManagedBases: []string{"main"}, DryRun: true})
+		if err != nil || !res.Approved || len(res.Decisions) != 1 || res.Decisions[0].PRNumber != 1 {
+			t.Fatalf("expected closed sibling PR to be dropped cleanly, res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("incremental sweep skips old PRs while keeping older sibling on same SHA", func(t *testing.T) {
+		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		fc := baseFixture()
+		fc.openPRs = []gh.OpenPullRequestSummary{
+			{Number: 1, HeadRefOID: "shared", BaseRefName: "main", UpdatedAt: now.Add(-10 * time.Minute)},
+			{Number: 2, HeadRefOID: "shared", BaseRefName: "main", UpdatedAt: now.Add(-3 * time.Hour)}, // older sibling on same SHA
+			{Number: 3, HeadRefOID: "oldsha", BaseRefName: "main", UpdatedAt: now.Add(-3 * time.Hour)}, // old PR on another SHA
+		}
+		fc.prs[1] = &gh.PullRequest{Number: 1, State: "open", User: gh.User{ID: 10}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "shared"}, Commits: 1, ChangedFiles: 1}
+		fc.prs[2] = &gh.PullRequest{Number: 2, State: "open", User: gh.User{ID: 11}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "shared"}, Labels: []gh.Label{{Name: DefaultHoldLabel}}, Commits: 1, ChangedFiles: 1}
+		fc.files[1] = []gh.PullRequestFile{{Filename: "pkg/net/dial.go"}}
+		fc.files[2] = []gh.PullRequestFile{{Filename: "pkg/net/dial.go"}}
+		fc.reviews[1] = []gh.Review{{ID: 1, User: gh.User{ID: 20, Login: "netowner"}, State: "APPROVED", CommitID: "shared"}}
+
+		res, err := RunSweep(context.Background(), fc, Options{
+			Owner: "o", Repo: "r", ManagedBases: []string{"main"}, OwnersAppID: 777, DryRun: true,
+			nowFn: func() time.Time { return now },
+		}, 45*time.Minute)
+		if err != nil {
+			t.Fatalf("RunSweep failed: %v", err)
+		}
+		if len(res) != 1 || res[0].TargetSHA != "shared" {
+			t.Fatalf("expected only recent head SHA evaluated, got %+v", res)
+		}
+		if res[0].Approved {
+			t.Fatal("expected held older sibling PR #2 to block shared SHA without calling ListOpenPullRequestsByHeadSHA")
+		}
+		if fc.openBySHACalls != 0 {
+			t.Fatalf("expected 0 ListOpenPullRequestsByHeadSHA calls, got %d", fc.openBySHACalls)
+		}
+	})
+
+	t.Run("unapproved PR with many OWNERS files avoids rate-limit exhaustion and sweep stays green on invalid OWNERS", func(t *testing.T) {
+		fc := baseFixture()
+		// PR #1: unapproved PR touching 10 OWNERS files -> validation deferred (0 ListTreeNonRecursive calls).
+		files10 := make([]gh.PullRequestFile, 10)
+		for i := range files10 {
+			files10[i] = gh.PullRequestFile{Filename: fmt.Sprintf("pkg/net/d%d/OWNERS", i)}
+		}
+		fc.prs[1] = &gh.PullRequest{Number: 1, State: "open", User: gh.User{ID: 10}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "head10"}, Commits: 1, ChangedFiles: len(files10)}
+		fc.files[1] = files10
+		res10, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 1, DryRun: true})
+		if err != nil || res10.Approved || res10.ValidationFailed {
+			t.Fatalf("expected unapproved 10-OWNERS PR to stay pending, res=%+v err=%v", res10, err)
+		}
+		if fc.listTreeNonRecCalls != 0 {
+			t.Fatalf("expected 0 ListTreeNonRecursive calls for unapproved 10-OWNERS PR, got %d", fc.listTreeNonRecCalls)
+		}
+
+		// PR #2: unapproved PR exceeding 200 OWNERS cap -> fails closed with 0 API calls and sweep stays green.
+		files250 := make([]gh.PullRequestFile, 250)
+		for i := range files250 {
+			files250[i] = gh.PullRequestFile{Filename: fmt.Sprintf("pkg/net/x%d/OWNERS", i)}
+		}
+		fc.prs[2] = &gh.PullRequest{Number: 2, State: "open", User: gh.User{ID: 10}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "head250"}, Commits: 1, ChangedFiles: len(files250)}
+		fc.files[2] = files250
+		fc.openPRs = []gh.OpenPullRequestSummary{
+			{Number: 2, HeadRefOID: "head250", BaseRefName: "main", UpdatedAt: time.Now()},
+		}
+		sweepRes, err := RunSweep(context.Background(), fc, Options{Owner: "o", Repo: "r", ManagedBases: []string{"main"}, OwnersAppID: 777, DryRun: true}, 0)
+		if err != nil {
+			t.Fatalf("expected RunSweep to succeed when PR fails deterministic OWNERS validation, got %v", err)
+		}
+		if len(sweepRes) != 1 || sweepRes[0].Approved || !sweepRes[0].ValidationFailed {
+			t.Fatalf("expected ValidationFailed on 250-OWNERS PR, got %+v", sweepRes)
+		}
+		if fc.listTreeNonRecCalls != 0 {
+			t.Fatalf("expected 0 ListTreeNonRecursive calls for >200 OWNERS cap violation, got %d", fc.listTreeNonRecCalls)
+		}
+
+		// PR #3: unapproved PR with 5 nested OWNERS paths (depth 20 each, total segments 105 > 32) defers with 0 API calls.
+		deep5 := make([]gh.PullRequestFile, 5)
+		for i := range deep5 {
+			deep5[i] = gh.PullRequestFile{Filename: fmt.Sprintf("pkg/net/d%d/%sOWNERS", i, strings.Repeat("a/", 18))}
+		}
+		fc.prs[3] = &gh.PullRequest{Number: 3, State: "open", User: gh.User{ID: 10}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "headdeep5"}, Commits: 1, ChangedFiles: len(deep5)}
+		fc.files[3] = deep5
+		resDeep, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 3, DryRun: true})
+		if err != nil || resDeep.Approved || resDeep.ValidationFailed {
+			t.Fatalf("expected unapproved 5-deep-OWNERS PR to defer validation, res=%+v err=%v", resDeep, err)
+		}
+		if fc.listTreeNonRecCalls != 0 {
+			t.Fatalf("expected 0 ListTreeNonRecursive calls for deep unapproved OWNERS PR, got %d", fc.listTreeNonRecCalls)
+		}
+	})
+
+	t.Run("runMergeGroup skips if ref is evicted during GraphQL lag retry and polls branch head on ancestor merge", func(t *testing.T) {
+		// Evicted during lag retry: skips without markInProgress/publish.
+		fcEvict := baseFixture()
+		fcEvict.matchingRefsSeq = [][]gh.GitRef{
+			{mkGitRef("refs/heads/gh-readonly-queue/main/pr-1-mg1", "mg1")},
+			nil, // evicted by the time lag retries finish
+		}
+		resEvict, err := Run(context.Background(), fcEvict, Options{
+			Owner: "o", Repo: "r", BaseRef: "main", MergeGroupHead: "mg1",
+			sleepFn: func(context.Context, time.Duration) error { return nil },
+		})
+		if err != nil || !resEvict.SkippedNoPR || len(fcEvict.created) != 0 {
+			t.Fatalf("expected evicted merge group to skip without publishing check run, res=%+v created=%+v err=%v", resEvict, fcEvict.created, err)
+		}
+
+		// Ancestor merged: GetBranchHeadSHA lags 1 poll before advancing, then retry succeeds.
+		fcAdv := baseFixture()
+		fcAdv.branchSHASeq = map[string][]string{
+			"main": {"livebase111", "livebase111", "livebase222", "livebase222", "livebase222"},
+		}
+		fcAdv.owners["livebase222"] = fcAdv.owners["livebase111"]
+		fcAdv.prs[2] = &gh.PullRequest{
+			Number: 2, State: "open", User: gh.User{ID: 10},
+			Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "pr2"},
+			Commits: 1, ChangedFiles: 1,
+		}
+		fcAdv.files[2] = []gh.PullRequestFile{{Filename: "pkg/net/dial.go"}}
+		fcAdv.reviews[2] = []gh.Review{{ID: 2, User: gh.User{ID: 20, Login: "netowner"}, State: "APPROVED", CommitID: "pr2"}}
+		fcAdv.mqEntries = []gh.MergeQueueEntry{{HeadCommitOID: "mg2", PRNumber: 2, PRHeadRefOID: "pr2"}}
+		fcAdv.cmpByBase = map[string]*gh.Comparison{
+			"livebase111": {
+				Status: "ahead", TotalCommits: 2,
+				Commits: []gh.Commit{
+					{SHA: "mg1-merged", Parents: []gh.CommitRef{{SHA: "livebase111"}}},
+					{SHA: "mg2", Parents: []gh.CommitRef{{SHA: "mg1-merged"}}},
+				},
+			},
+			"livebase222": {
+				Status: "ahead", TotalCommits: 1,
+				Commits: []gh.Commit{
+					{SHA: "mg2", Parents: []gh.CommitRef{{SHA: "livebase222"}}},
+				},
+			},
+		}
+		fcAdv.commitFiles = map[string][]gh.PullRequestFile{"mg2": {{Filename: "pkg/net/dial.go"}}}
+		resAdv, err := Run(context.Background(), fcAdv, Options{
+			Owner: "o", Repo: "r", BaseRef: "main", MergeGroupHead: "mg2", DryRun: true,
+			sleepFn: func(context.Context, time.Duration) error { return nil },
+		})
+		if err != nil || !resAdv.Approved {
+			t.Fatalf("expected lagged branch-head advance after ancestor merge to recover on retry, res=%+v err=%v", resAdv, err)
 		}
 	})
 }
