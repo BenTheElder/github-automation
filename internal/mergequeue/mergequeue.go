@@ -129,6 +129,8 @@ func Run(ctx context.Context, client Client, opts Options) ([]PRAction, error) {
 	if err := ownerscheck.ValidateBranchPatterns(opts.Branches); err != nil {
 		return nil, err
 	}
+	// cache immutable SHA-addressed git tree and file reads across a single Run invocation
+	client = newReadCacheClient(client)
 	if opts.Comment != nil {
 		if opts.ForceDequeue {
 			return nil, errors.New("force dequeue is not supported for comment triggers")
@@ -326,6 +328,11 @@ func Run(ctx context.Context, client Client, opts Options) ([]PRAction, error) {
 				errs = append(errs, err)
 				continue
 			}
+			// unqueued PRs without armed auto-merge cannot be enqueued, dequeued, or have auto-merge disabled when owners is not passing
+			if state != checkPassing && !queued && (!opts.AutoMerge || pr.AutoMerge == nil) {
+				actions = append(actions, PRAction{PRNumber: pr.Number, Action: "noop", Reason: reason})
+				continue
+			}
 			dec, evalErr := ownerscheck.EvaluatePR(ctx, client, opts.Owner, opts.Repo, pr, opts.HoldLabel)
 			switch state {
 			case checkPending:
@@ -496,6 +503,45 @@ func Run(ctx context.Context, client Client, opts Options) ([]PRAction, error) {
 		actions = append(actions, PRAction{PRNumber: pr.Number, Action: "enqueued", Reason: fmt.Sprintf("enqueued at %s", pr.Head.SHA)})
 	}
 	return actions, errors.Join(errs...)
+}
+
+// readCacheClient caches immutable SHA-addressed tree, file, and blob reads within one Run call
+// via owners.ReadCache so --sweep-queued and shared-SHA multi-PR reconciles do not refetch OWNERS per PR.
+type readCacheClient struct {
+	Client
+	reads *owners.ReadCache
+}
+
+type readCacheBlobClient struct {
+	*readCacheClient
+	blobs owners.BlobBatchReader
+}
+
+func (c *readCacheBlobClient) GetBlobsBySHA(ctx context.Context, owner, repo string, shas []string) (map[string]gh.BlobObject, error) {
+	return c.reads.GetBlobsBySHA(ctx, c.blobs, owner, repo, shas)
+}
+
+func newReadCacheClient(base Client) Client {
+	rc := &readCacheClient{
+		Client: base,
+		reads:  owners.NewReadCache(),
+	}
+	if br, ok := base.(owners.BlobBatchReader); ok {
+		return &readCacheBlobClient{readCacheClient: rc, blobs: br}
+	}
+	return rc
+}
+
+func (c *readCacheClient) ListTree(ctx context.Context, owner, repo, sha string) ([]gh.TreeEntry, bool, error) {
+	return c.reads.ListTree(ctx, c.Client, owner, repo, sha)
+}
+
+func (c *readCacheClient) ListTreeNonRecursive(ctx context.Context, owner, repo, treeSHA string) ([]gh.TreeEntry, bool, error) {
+	return c.reads.ListTreeNonRecursive(ctx, c.Client, owner, repo, treeSHA)
+}
+
+func (c *readCacheClient) GetFileRaw(ctx context.Context, owner, repo, ref, filePath string) ([]byte, error) {
+	return c.reads.GetFileRaw(ctx, c.Client, owner, repo, ref, filePath)
 }
 
 type checkState int

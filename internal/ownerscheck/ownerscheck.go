@@ -117,23 +117,28 @@ type SkippedReview struct {
 
 // UncoveredPath records a changed file lacking an eligible approver
 type UncoveredPath struct {
-	Path      string
-	Approvers []string
+	Path                string
+	Approvers           []string
+	SelfApprovalBlocked bool // true when the PR author is eligible for Path but Path is an OWNERS or .github path
 }
 
 // PRDecision holds the full OWNERS evaluation trace for one PR
 type PRDecision struct {
-	PRNumber       int
-	BaseRef        string
-	BaseSHA        string
-	HeadSHA        string
-	Approved       bool
-	Held           bool
-	ValidApprovals []ValidApproval
-	SkippedReviews []SkippedReview
-	Uncovered      []UncoveredPath
-	PathsChecked   int
-	ErrorMessage   string
+	PRNumber          int
+	BaseRef           string
+	BaseSHA           string
+	HeadSHA           string
+	Approved          bool
+	Held              bool
+	SelfApprovedBy    string // PR author login when SelfApprovedPaths > 0
+	SelfApprovedPaths int    // changed paths covered via implicit author self-approval
+	NeedsPeerReview   bool   // true when all paths are covered via self-approval on an unheld PR but no other OWNERS member approved
+	PeerLookupNote    string // optional note when sibling OWNERS peer lookup was truncated or capped
+	ValidApprovals    []ValidApproval
+	SkippedReviews    []SkippedReview
+	Uncovered         []UncoveredPath
+	PathsChecked      int
+	ErrorMessage      string
 }
 
 // Result holds the outcome across one or more evaluated PRs
@@ -150,7 +155,7 @@ type Result struct {
 
 // Run evaluates OWNERS for a PR (across all open PRs sharing its head SHA), HeadSHA, or merge_group
 func Run(ctx context.Context, client Client, opts Options) (*Result, error) {
-	return runInternal(ctx, client, opts, false, nil, time.Time{})
+	return runInternal(ctx, newReadCacheClient(client), opts, false, nil, time.Time{})
 }
 
 type markInProgressError struct {
@@ -505,7 +510,8 @@ func RunSweep(ctx context.Context, client Client, opts Options, since time.Durat
 	if opts.nowFn != nil {
 		now = opts.nowFn
 	}
-	cachedClient := newSweepCacheClient(client)
+	reads := owners.NewReadCache()
+	cachedClient := newSweepCacheClient(client, reads)
 	var (
 		results []*Result
 		errs    []error
@@ -513,7 +519,7 @@ func RunSweep(ctx context.Context, client Client, opts Options, since time.Durat
 
 	// Backfill stalled merge_group entries first so lost merge_group dispatches recover quickly
 	// even on large repositories with many open PRs.
-	mgResults, mgStopped, mgErr := sweepMergeGroups(ctx, client, cachedClient, opts, now)
+	mgResults, mgStopped, mgErr := sweepMergeGroups(ctx, client, reads, opts, now)
 	results = append(results, mgResults...)
 	if mgErr != nil {
 		errs = append(errs, mgErr)
@@ -685,26 +691,56 @@ func checkSweepRateLimit(client Client, configuredFloor int) error {
 	return nil
 }
 
-// mergeGroupCacheClient shares immutable SHA-addressed tree/file caches with sweepCacheClient
-// without caching mutable GetBranchHeadSHA calls needed by runMergeGroupWithRetry.
-type mergeGroupCacheClient struct {
+type hasReadCache interface {
+	readCache() *owners.ReadCache
+}
+
+// readCacheClient shares immutable SHA-addressed git tree, file, and blob caches via owners.ReadCache
+// without caching mutable GetBranchHeadSHA calls.
+type readCacheClient struct {
 	Client
-	cache *sweepCacheClient
+	reads *owners.ReadCache
 }
 
-func (c *mergeGroupCacheClient) ListTree(ctx context.Context, owner, repo, sha string) ([]gh.TreeEntry, bool, error) {
-	return c.cache.ListTree(ctx, owner, repo, sha)
+func (c *readCacheClient) readCache() *owners.ReadCache { return c.reads }
+
+type readCacheBlobClient struct {
+	*readCacheClient
+	blobs owners.BlobBatchReader
 }
 
-func (c *mergeGroupCacheClient) ListTreeNonRecursive(ctx context.Context, owner, repo, treeSHA string) ([]gh.TreeEntry, bool, error) {
-	return c.cache.ListTreeNonRecursive(ctx, owner, repo, treeSHA)
+func (c *readCacheBlobClient) GetBlobsBySHA(ctx context.Context, owner, repo string, shas []string) (map[string]gh.BlobObject, error) {
+	return c.reads.GetBlobsBySHA(ctx, c.blobs, owner, repo, shas)
 }
 
-func (c *mergeGroupCacheClient) GetFileRaw(ctx context.Context, owner, repo, ref, filePath string) ([]byte, error) {
-	return c.cache.GetFileRaw(ctx, owner, repo, ref, filePath)
+func newReadCacheClient(base Client) Client {
+	if _, ok := base.(hasReadCache); ok {
+		return base
+	}
+	return newReadCacheClientWith(base, owners.NewReadCache())
 }
 
-func sweepMergeGroups(ctx context.Context, client Client, cache *sweepCacheClient, opts Options, now func() time.Time) ([]*Result, bool, error) {
+func newReadCacheClientWith(base Client, reads *owners.ReadCache) Client {
+	rc := &readCacheClient{Client: base, reads: reads}
+	if br, ok := base.(owners.BlobBatchReader); ok {
+		return &readCacheBlobClient{readCacheClient: rc, blobs: br}
+	}
+	return rc
+}
+
+func (c *readCacheClient) ListTree(ctx context.Context, owner, repo, sha string) ([]gh.TreeEntry, bool, error) {
+	return c.reads.ListTree(ctx, c.Client, owner, repo, sha)
+}
+
+func (c *readCacheClient) ListTreeNonRecursive(ctx context.Context, owner, repo, treeSHA string) ([]gh.TreeEntry, bool, error) {
+	return c.reads.ListTreeNonRecursive(ctx, c.Client, owner, repo, treeSHA)
+}
+
+func (c *readCacheClient) GetFileRaw(ctx context.Context, owner, repo, ref, filePath string) ([]byte, error) {
+	return c.reads.GetFileRaw(ctx, c.Client, owner, repo, ref, filePath)
+}
+
+func sweepMergeGroups(ctx context.Context, client Client, reads *owners.ReadCache, opts Options, now func() time.Time) ([]*Result, bool, error) {
 	refs, err := client.ListMatchingRefs(ctx, opts.Owner, opts.Repo, MergeQueueRefPrefix)
 	if err != nil {
 		return nil, gh.IsRateLimitError(err) || ctx.Err() != nil, fmt.Errorf("failed to list active merge queue refs: %w", err)
@@ -741,7 +777,7 @@ func sweepMergeGroups(ctx context.Context, client Client, cache *sweepCacheClien
 	if checkName == "" {
 		checkName = DefaultCheckName
 	}
-	mgClient := &mergeGroupCacheClient{Client: client, cache: cache}
+	mgClient := newReadCacheClientWith(client, reads)
 	mgStartedAt := now()
 	seenHeads := make(map[string]struct{})
 	var (
@@ -858,11 +894,6 @@ func mergeGroupNeedsBackfill(ctx context.Context, client Client, opts Options, c
 	return true, nil
 }
 
-type cachedTree struct {
-	entries   []gh.TreeEntry
-	truncated bool
-}
-
 type flightCall[T any] struct {
 	done chan struct{}
 	val  T
@@ -940,26 +971,33 @@ func (fc *flightCache[T]) do(ctx context.Context, key string, fn func() (T, erro
 // across one RunSweep invocation so large repos do not refetch OWNERS trees or merge-queue refs per PR.
 type sweepCacheClient struct {
 	Client
+	reads        *owners.ReadCache
 	branchSHAs   *flightCache[string]
-	trees        *flightCache[cachedTree]
-	nonRec       *flightCache[cachedTree]
-	files        *flightCache[[]byte]
 	matchingRefs *flightCache[[]gh.GitRef]
 }
 
-func newSweepCacheClient(base Client) *sweepCacheClient {
-	return &sweepCacheClient{
-		Client:       base,
-		branchSHAs:   newFlightCache[string](),
-		trees:        newFlightCache[cachedTree](),
-		nonRec:       newFlightCache[cachedTree](),
-		files:        newFlightCache[[]byte](),
-		matchingRefs: newFlightCache[[]gh.GitRef](),
-	}
+func (c *sweepCacheClient) readCache() *owners.ReadCache { return c.reads }
+
+type sweepCacheBlobClient struct {
+	*sweepCacheClient
+	blobs owners.BlobBatchReader
 }
 
-func cloneCachedTree(t cachedTree) cachedTree {
-	return cachedTree{entries: slices.Clone(t.entries), truncated: t.truncated}
+func (c *sweepCacheBlobClient) GetBlobsBySHA(ctx context.Context, owner, repo string, shas []string) (map[string]gh.BlobObject, error) {
+	return c.reads.GetBlobsBySHA(ctx, c.blobs, owner, repo, shas)
+}
+
+func newSweepCacheClient(base Client, reads *owners.ReadCache) Client {
+	sc := &sweepCacheClient{
+		Client:       base,
+		reads:        reads,
+		branchSHAs:   newFlightCache[string](),
+		matchingRefs: newFlightCache[[]gh.GitRef](),
+	}
+	if br, ok := base.(owners.BlobBatchReader); ok {
+		return &sweepCacheBlobClient{sweepCacheClient: sc, blobs: br}
+	}
+	return sc
 }
 
 func (c *sweepCacheClient) GetBranchHeadSHA(ctx context.Context, owner, repo, branch string) (string, error) {
@@ -973,7 +1011,7 @@ func (c *sweepCacheClient) GetBranchHeadSHA(ctx context.Context, owner, repo, br
 	}, func(s string) string { return s })
 }
 
-// ListMatchingRefs caches active merge-queue refs for the PR sweep only (mergeGroupCacheClient
+// ListMatchingRefs caches active merge-queue refs for the PR sweep only (readCacheClient
 // bypasses this method). PR head SHAs come from the prListStartedAt open-PR snapshot, so caching
 // refs for isActiveMergeQueueHead cannot miss a merge-group head created after the snapshot.
 func (c *sweepCacheClient) ListMatchingRefs(ctx context.Context, owner, repo, prefix string) ([]gh.GitRef, error) {
@@ -984,28 +1022,15 @@ func (c *sweepCacheClient) ListMatchingRefs(ctx context.Context, owner, repo, pr
 }
 
 func (c *sweepCacheClient) ListTree(ctx context.Context, owner, repo, sha string) ([]gh.TreeEntry, bool, error) {
-	key := owner + "/" + repo + ":" + sha
-	t, err := c.trees.do(ctx, key, func() (cachedTree, error) {
-		entries, truncated, err := c.Client.ListTree(ctx, owner, repo, sha)
-		return cachedTree{entries: entries, truncated: truncated}, err
-	}, cloneCachedTree)
-	return t.entries, t.truncated, err
+	return c.reads.ListTree(ctx, c.Client, owner, repo, sha)
 }
 
 func (c *sweepCacheClient) ListTreeNonRecursive(ctx context.Context, owner, repo, treeSHA string) ([]gh.TreeEntry, bool, error) {
-	key := owner + "/" + repo + ":" + treeSHA
-	t, err := c.nonRec.do(ctx, key, func() (cachedTree, error) {
-		entries, truncated, err := c.Client.ListTreeNonRecursive(ctx, owner, repo, treeSHA)
-		return cachedTree{entries: entries, truncated: truncated}, err
-	}, cloneCachedTree)
-	return t.entries, t.truncated, err
+	return c.reads.ListTreeNonRecursive(ctx, c.Client, owner, repo, treeSHA)
 }
 
 func (c *sweepCacheClient) GetFileRaw(ctx context.Context, owner, repo, ref, filePath string) ([]byte, error) {
-	key := owner + "/" + repo + ":" + ref + ":" + filePath
-	return c.files.do(ctx, key, func() ([]byte, error) {
-		return c.Client.GetFileRaw(ctx, owner, repo, ref, filePath)
-	}, slices.Clone[[]byte])
+	return c.reads.GetFileRaw(ctx, c.Client, owner, repo, ref, filePath)
 }
 
 func runFromPR(ctx context.Context, client Client, opts Options, markInProgress func(string) error) (*Result, error) {
@@ -1443,6 +1468,9 @@ func verifyPRSnapshot(before, after *gh.PullRequest, holdLabel string) error {
 		return &snapshotDriftError{msg: fmt.Sprintf("PR #%d head SHA changed from %s to %s during evaluation", before.Number, before.Head.SHA, after.Head.SHA)}
 	case after.Base.Ref != before.Base.Ref:
 		return &snapshotDriftError{msg: fmt.Sprintf("PR #%d base ref changed from %q to %q during evaluation", before.Number, before.Base.Ref, after.Base.Ref)}
+	case after.User.ID != before.User.ID || !strings.EqualFold(after.User.Login, before.User.Login) || !strings.EqualFold(after.User.Type, before.User.Type):
+		return &snapshotDriftError{msg: fmt.Sprintf("PR #%d author changed from %q (id=%d, type=%q) to %q (id=%d, type=%q) during evaluation",
+			before.Number, before.User.Login, before.User.ID, before.User.Type, after.User.Login, after.User.ID, after.User.Type)}
 	case after.ChangedFiles != before.ChangedFiles:
 		return &snapshotDriftError{msg: fmt.Sprintf("PR #%d changed file count changed from %d to %d during evaluation", before.Number, before.ChangedFiles, after.ChangedFiles)}
 	case after.Commits != before.Commits:
@@ -1598,6 +1626,9 @@ func evaluatePRWithOpts(ctx context.Context, client PRClient, opts Options, pr *
 		approverSet[strings.ToLower(a.Login)] = struct{}{}
 	}
 
+	authorCanSelfApprove := isHumanUser(pr.User)
+	authorLower := strings.ToLower(pr.User.Login)
+
 	for _, p := range checkPaths {
 		eligible := tree.ApproversForPath(p)
 		covered := false
@@ -1607,15 +1638,41 @@ func evaluatePRWithOpts(ctx context.Context, client PRClient, opts Options, pr *
 				break
 			}
 		}
+		selfBlocked := false
+		if !covered && authorCanSelfApprove && slices.Contains(eligible, authorLower) {
+			if owners.IsOwnersPath(p) || owners.IsRootOnlyPath(p) {
+				selfBlocked = true
+			} else {
+				covered = true
+				dec.SelfApprovedPaths++
+			}
+		}
 		if !covered {
 			dec.Uncovered = append(dec.Uncovered, UncoveredPath{
-				Path:      p,
-				Approvers: eligible,
+				Path:                p,
+				Approvers:           eligible,
+				SelfApprovalBlocked: selfBlocked,
 			})
 		}
 	}
 
-	dec.Approved = !dec.Held && len(dec.Uncovered) == 0
+	if dec.SelfApprovedPaths > 0 {
+		dec.SelfApprovedBy = pr.User.Login
+		if !dec.Held && len(dec.Uncovered) == 0 {
+			// author self-approval still requires an approving review from another OWNERS member
+			peerLogins := peerApprovalLogins(dec.ValidApprovals)
+			lookup, err := tree.LookupAnyMember(ctx, client, peerLogins)
+			if err != nil {
+				return dec, nil, fmt.Errorf("failed to check peer OWNERS membership for branch %q: %w", pr.Base.Ref, err)
+			}
+			dec.NeedsPeerReview = !lookup.Matched
+			if !lookup.Matched {
+				dec.PeerLookupNote = formatPeerLookupNote(lookup)
+			}
+		}
+	}
+
+	dec.Approved = !dec.Held && len(dec.Uncovered) == 0 && !dec.NeedsPeerReview
 	if opts.LocalOwnersDir == "" {
 		changedOwners, err := owners.ChangedOwnersPaths(paths)
 		if err != nil {
@@ -1642,6 +1699,35 @@ func evaluatePRWithOpts(ctx context.Context, client PRClient, opts Options, pr *
 		}
 	}
 	return dec, pathSet, nil
+}
+
+func formatPeerLookupNote(r owners.MemberLookupResult) string {
+	switch {
+	case r.Truncated:
+		return "git tree was truncated; only root and ancestor OWNERS files were checked"
+	case r.Capped:
+		return fmt.Sprintf("sibling OWNERS scan reached the %d-file cap; only root, ancestor, and the first %d sibling OWNERS files were checked", r.Limit, r.Limit)
+	default:
+		return ""
+	}
+}
+
+func isHumanUser(u gh.User) bool {
+	return u.Login != "" && strings.EqualFold(u.Type, "User") && !strings.HasSuffix(strings.ToLower(u.Login), "[bot]")
+}
+
+func isBotUser(u gh.User) bool {
+	return strings.EqualFold(u.Type, "Bot") || strings.HasSuffix(strings.ToLower(u.Login), "[bot]")
+}
+
+func peerApprovalLogins(approvals []ValidApproval) []string {
+	out := make([]string, 0, len(approvals))
+	for _, a := range approvals {
+		if a.Login != "" {
+			out = append(out, a.Login)
+		}
+	}
+	return out
 }
 
 func evaluateReviews(reviews []gh.Review, headSHA string, prAuthorID int64, lastBaseRefChanged time.Time) ([]ValidApproval, []SkippedReview) {
@@ -1688,11 +1774,15 @@ func evaluateReviews(reviews []gh.Review, headSHA string, prAuthorID int64, last
 			})
 			continue
 		}
-		if strings.EqualFold(rev.User.Type, "Bot") || strings.HasSuffix(strings.ToLower(rev.User.Login), "[bot]") {
+		if !isHumanUser(rev.User) {
+			reason := "bot reviews are not counted"
+			if !isBotUser(rev.User) {
+				reason = fmt.Sprintf("non-user reviews (%q) are not counted", rev.User.Type)
+			}
 			skipped = append(skipped, SkippedReview{
 				Login:    rev.User.Login,
 				ReviewID: rev.ID,
-				Reason:   "bot reviews are not counted",
+				Reason:   reason,
 			})
 			continue
 		}
@@ -1700,7 +1790,7 @@ func evaluateReviews(reviews []gh.Review, headSHA string, prAuthorID int64, last
 			skipped = append(skipped, SkippedReview{
 				Login:    rev.User.Login,
 				ReviewID: rev.ID,
-				Reason:   "self-approval blocked (PR author)",
+				Reason:   "self-review ignored (PR author)",
 			})
 			continue
 		}
@@ -1774,7 +1864,18 @@ func buildResult(targetSHA, holdLabel string, decisions []PRDecision, groupByBas
 		} else if d.Held {
 			fmt.Fprintf(&b, "- Status: **held** (%s label present)\n", formatInlineCode(holdLabel))
 		} else if d.Approved {
-			fmt.Fprintf(&b, "- Status: **approved** (%d paths covered)\n", d.PathsChecked)
+			if d.SelfApprovedPaths > 0 {
+				fmt.Fprintf(&b, "- Status: **approved** (%d paths covered, %d self-approved by author %s)\n", d.PathsChecked, d.SelfApprovedPaths, formatInlineCode(d.SelfApprovedBy))
+			} else {
+				fmt.Fprintf(&b, "- Status: **approved** (%d paths covered)\n", d.PathsChecked)
+			}
+		} else if len(d.Uncovered) == 0 && d.NeedsPeerReview {
+			fmt.Fprintf(&b, "- Status: **waiting for OWNERS approval** (author %s self-approved %d of %d paths; requires an approving review from another OWNERS member)\n", formatInlineCode(d.SelfApprovedBy), d.SelfApprovedPaths, d.PathsChecked)
+			if d.PeerLookupNote != "" {
+				fmt.Fprintf(&b, "- Note: %s\n", d.PeerLookupNote)
+			}
+		} else if d.SelfApprovedPaths > 0 {
+			fmt.Fprintf(&b, "- Status: **waiting for OWNERS approval** (%d of %d paths uncovered, %d self-approved by author %s)\n", len(d.Uncovered), d.PathsChecked, d.SelfApprovedPaths, formatInlineCode(d.SelfApprovedBy))
 		} else {
 			fmt.Fprintf(&b, "- Status: **waiting for OWNERS approval** (%d of %d paths uncovered)\n", len(d.Uncovered), d.PathsChecked)
 		}
@@ -1796,7 +1897,11 @@ func buildResult(targetSHA, holdLabel string, decisions []PRDecision, groupByBas
 				limit = 30
 			}
 			for _, u := range d.Uncovered[:limit] {
-				fmt.Fprintf(&b, "- %s: requires one of %s\n", formatInlineCode(u.Path), formatHandles(u.Approvers))
+				if u.SelfApprovalBlocked {
+					fmt.Fprintf(&b, "- %s: requires one of %s (OWNERS and .github/ paths cannot be self-approved)\n", formatInlineCode(u.Path), formatHandles(u.Approvers))
+				} else {
+					fmt.Fprintf(&b, "- %s: requires one of %s\n", formatInlineCode(u.Path), formatHandles(u.Approvers))
+				}
 			}
 			if len(d.Uncovered) > limit {
 				fmt.Fprintf(&b, "- ... and %d more uncovered paths\n", len(d.Uncovered)-limit)
