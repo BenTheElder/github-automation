@@ -50,6 +50,7 @@ type fakeClient struct {
 	existingComments   map[int][]gh.IssueComment
 	comments           []string
 	updatedIDs         []int64
+	listTreeCalls      int
 }
 
 func (f *fakeClient) GetBranchHeadSHA(_ context.Context, _, _, branch string) (string, error) {
@@ -59,6 +60,7 @@ func (f *fakeClient) GetBranchHeadSHA(_ context.Context, _, _, branch string) (s
 	return "base1", nil
 }
 func (f *fakeClient) ListTree(_ context.Context, _, _, sha string) ([]gh.TreeEntry, bool, error) {
+	f.listTreeCalls++
 	m := f.owners[sha]
 	if m == nil {
 		return []gh.TreeEntry{{Path: "OWNERS", Type: "blob", Mode: "100644"}}, false, nil
@@ -834,6 +836,59 @@ func TestMergeQueueSync(t *testing.T) {
 		}
 		if len(fcCommentRL.comments) != 0 {
 			t.Fatalf("expected no duplicate CreateIssueComment on rate-limit 403, comments=%v", fcCommentRL.comments)
+		}
+	})
+
+	t.Run("self-approved PR enqueues with sibling OWNERS member, dequeues when removed, and skips EvaluatePR on unqueued queued check", func(t *testing.T) {
+		fc := &fakeClient{
+			branchSHAs: map[string]string{"main": "base1"},
+			owners: map[string]map[string][]byte{
+				"base1": {
+					"OWNERS":             []byte("approvers:\n  - rootowner\n"),
+					"pkg/net/OWNERS":     []byte("approvers:\n  - netowner\n"),
+					"pkg/storage/OWNERS": []byte("reviewers:\n  - storagerev\n"),
+				},
+			},
+			prs: map[int]*gh.PullRequest{
+				5: {
+					Number: 5, NodeID: "PR_5", State: "open",
+					User: gh.User{ID: 20, Login: "netowner"},
+					Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "sha5"},
+					ChangedFiles: 1, Commits: 1,
+				},
+			},
+			files:   map[int][]gh.PullRequestFile{5: {{Filename: "pkg/net/dial.go"}}},
+			reviews: map[int][]gh.Review{5: {{ID: 1, User: gh.User{ID: 31, Login: "storagerev"}, State: "APPROVED", CommitID: "sha5"}}},
+			checks:  map[string][]gh.CheckRun{"sha5": {{ID: 1, Name: "owners", Status: "completed", Conclusion: "success", App: ownersApp}}},
+		}
+		acts, err := Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 5, OwnersAppID: ownersApp.ID})
+		if err != nil || len(acts) != 1 || acts[0].Action != "enqueued" {
+			t.Fatalf("expected self-approved PR with sibling OWNERS member to enqueue, acts=%+v err=%v", acts, err)
+		}
+
+		// Removing storagerev from pkg/storage/OWNERS dequeues the queued PR even if owners check hasn't updated yet.
+		fc.owners["base1"]["pkg/storage/OWNERS"] = []byte("approvers:\n  - storageowner\n")
+		fc.mqEntries = map[string][]gh.MergeQueueEntry{"main": {{PRNumber: 5, PRNodeID: "PR_5"}}}
+		acts, err = Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 5, OwnersAppID: ownersApp.ID})
+		if err != nil || len(acts) != 1 || acts[0].Action != "dequeued" {
+			t.Fatalf("expected queued self-approved PR to dequeue after sibling reviewer removed, acts=%+v err=%v", acts, err)
+		}
+
+		// Unqueued PR with resting queued owners check and no auto-merge skips EvaluatePR (0 ListTree calls).
+		fc.mqEntries = nil
+		fc.listTreeCalls = 0
+		fc.checks["sha5"] = []gh.CheckRun{{ID: 2, Name: "owners", Status: "queued", Output: gh.CheckRunOutput{Title: "Waiting for OWNERS approval"}, App: ownersApp}}
+		acts, err = Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 5, OwnersAppID: ownersApp.ID})
+		if err != nil || len(acts) != 1 || acts[0].Action != "noop" || fc.listTreeCalls != 0 {
+			t.Fatalf("expected unqueued resting queued PR to noop without EvaluatePR, acts=%+v listTreeCalls=%d err=%v", acts, fc.listTreeCalls, err)
+		}
+
+		// Unqueued PR with resting queued owners check AND AutoMerge enabled must still run EvaluatePR and disable auto-merge.
+		fc.prs[5].AutoMerge = &gh.AutoMerge{MergeMethod: "SQUASH"}
+		fc.listTreeCalls = 0
+		acts, err = Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 5, OwnersAppID: ownersApp.ID, AutoMerge: true})
+		if err != nil || len(acts) != 1 || acts[0].Action != "auto_merge_disabled" || len(fc.autoMergeOff) != 1 || fc.listTreeCalls != 1 {
+			t.Fatalf("expected unqueued auto-merge PR with resting queued owners check to evaluate and disable auto-merge, acts=%+v off=%v listTreeCalls=%d err=%v", acts, fc.autoMergeOff, fc.listTreeCalls, err)
 		}
 	})
 }

@@ -123,17 +123,20 @@ type UncoveredPath struct {
 
 // PRDecision holds the full OWNERS evaluation trace for one PR
 type PRDecision struct {
-	PRNumber       int
-	BaseRef        string
-	BaseSHA        string
-	HeadSHA        string
-	Approved       bool
-	Held           bool
-	ValidApprovals []ValidApproval
-	SkippedReviews []SkippedReview
-	Uncovered      []UncoveredPath
-	PathsChecked   int
-	ErrorMessage   string
+	PRNumber          int
+	BaseRef           string
+	BaseSHA           string
+	HeadSHA           string
+	Approved          bool
+	Held              bool
+	SelfApprovedBy    string // PR author login when SelfApprovedPaths > 0
+	SelfApprovedPaths int    // changed paths covered via implicit author self-approval
+	NeedsPeerReview   bool   // true when all paths are covered via self-approval on an unheld PR but no other OWNERS member approved
+	ValidApprovals    []ValidApproval
+	SkippedReviews    []SkippedReview
+	Uncovered         []UncoveredPath
+	PathsChecked      int
+	ErrorMessage      string
 }
 
 // Result holds the outcome across one or more evaluated PRs
@@ -1443,6 +1446,8 @@ func verifyPRSnapshot(before, after *gh.PullRequest, holdLabel string) error {
 		return &snapshotDriftError{msg: fmt.Sprintf("PR #%d head SHA changed from %s to %s during evaluation", before.Number, before.Head.SHA, after.Head.SHA)}
 	case after.Base.Ref != before.Base.Ref:
 		return &snapshotDriftError{msg: fmt.Sprintf("PR #%d base ref changed from %q to %q during evaluation", before.Number, before.Base.Ref, after.Base.Ref)}
+	case after.User.ID != before.User.ID || !strings.EqualFold(after.User.Login, before.User.Login) || !strings.EqualFold(after.User.Type, before.User.Type):
+		return &snapshotDriftError{msg: fmt.Sprintf("PR #%d author changed during evaluation", before.Number)}
 	case after.ChangedFiles != before.ChangedFiles:
 		return &snapshotDriftError{msg: fmt.Sprintf("PR #%d changed file count changed from %d to %d during evaluation", before.Number, before.ChangedFiles, after.ChangedFiles)}
 	case after.Commits != before.Commits:
@@ -1598,6 +1603,9 @@ func evaluatePRWithOpts(ctx context.Context, client PRClient, opts Options, pr *
 		approverSet[strings.ToLower(a.Login)] = struct{}{}
 	}
 
+	authorCanSelfApprove := pr.User.Login != "" && !isBotUser(pr.User)
+	authorLower := strings.ToLower(pr.User.Login)
+
 	for _, p := range checkPaths {
 		eligible := tree.ApproversForPath(p)
 		covered := false
@@ -1607,6 +1615,10 @@ func evaluatePRWithOpts(ctx context.Context, client PRClient, opts Options, pr *
 				break
 			}
 		}
+		if !covered && authorCanSelfApprove && !owners.IsOwnersPath(p) && slices.Contains(eligible, authorLower) {
+			covered = true
+			dec.SelfApprovedPaths++
+		}
 		if !covered {
 			dec.Uncovered = append(dec.Uncovered, UncoveredPath{
 				Path:      p,
@@ -1615,7 +1627,20 @@ func evaluatePRWithOpts(ctx context.Context, client PRClient, opts Options, pr *
 		}
 	}
 
-	dec.Approved = !dec.Held && len(dec.Uncovered) == 0
+	if dec.SelfApprovedPaths > 0 {
+		dec.SelfApprovedBy = pr.User.Login
+		if !dec.Held && len(dec.Uncovered) == 0 {
+			// author self-approval still requires an approving review from another OWNERS member
+			peerLogins := peerApprovalLogins(dec.ValidApprovals)
+			hasPeerReview, err := tree.HasAnyMember(ctx, client, owner, repo, peerLogins)
+			if err != nil {
+				return dec, nil, fmt.Errorf("failed to check peer OWNERS membership for branch %q: %w", pr.Base.Ref, err)
+			}
+			dec.NeedsPeerReview = !hasPeerReview
+		}
+	}
+
+	dec.Approved = !dec.Held && len(dec.Uncovered) == 0 && !dec.NeedsPeerReview
 	if opts.LocalOwnersDir == "" {
 		changedOwners, err := owners.ChangedOwnersPaths(paths)
 		if err != nil {
@@ -1642,6 +1667,20 @@ func evaluatePRWithOpts(ctx context.Context, client PRClient, opts Options, pr *
 		}
 	}
 	return dec, pathSet, nil
+}
+
+func isBotUser(u gh.User) bool {
+	return strings.EqualFold(u.Type, "Bot") || strings.HasSuffix(strings.ToLower(u.Login), "[bot]")
+}
+
+func peerApprovalLogins(approvals []ValidApproval) []string {
+	out := make([]string, 0, len(approvals))
+	for _, a := range approvals {
+		if a.Login != "" {
+			out = append(out, a.Login)
+		}
+	}
+	return out
 }
 
 func evaluateReviews(reviews []gh.Review, headSHA string, prAuthorID int64, lastBaseRefChanged time.Time) ([]ValidApproval, []SkippedReview) {
@@ -1688,7 +1727,7 @@ func evaluateReviews(reviews []gh.Review, headSHA string, prAuthorID int64, last
 			})
 			continue
 		}
-		if strings.EqualFold(rev.User.Type, "Bot") || strings.HasSuffix(strings.ToLower(rev.User.Login), "[bot]") {
+		if isBotUser(rev.User) {
 			skipped = append(skipped, SkippedReview{
 				Login:    rev.User.Login,
 				ReviewID: rev.ID,
@@ -1700,7 +1739,7 @@ func evaluateReviews(reviews []gh.Review, headSHA string, prAuthorID int64, last
 			skipped = append(skipped, SkippedReview{
 				Login:    rev.User.Login,
 				ReviewID: rev.ID,
-				Reason:   "self-approval blocked (PR author)",
+				Reason:   "self-review ignored (PR author)",
 			})
 			continue
 		}
@@ -1774,7 +1813,15 @@ func buildResult(targetSHA, holdLabel string, decisions []PRDecision, groupByBas
 		} else if d.Held {
 			fmt.Fprintf(&b, "- Status: **held** (%s label present)\n", formatInlineCode(holdLabel))
 		} else if d.Approved {
-			fmt.Fprintf(&b, "- Status: **approved** (%d paths covered)\n", d.PathsChecked)
+			if d.SelfApprovedPaths > 0 {
+				fmt.Fprintf(&b, "- Status: **approved** (%d paths covered, %d self-approved by author %s)\n", d.PathsChecked, d.SelfApprovedPaths, formatInlineCode(d.SelfApprovedBy))
+			} else {
+				fmt.Fprintf(&b, "- Status: **approved** (%d paths covered)\n", d.PathsChecked)
+			}
+		} else if len(d.Uncovered) == 0 && d.NeedsPeerReview {
+			fmt.Fprintf(&b, "- Status: **waiting for OWNERS approval** (author %s self-approved %d of %d paths; requires an approving review from another OWNERS member)\n", formatInlineCode(d.SelfApprovedBy), d.SelfApprovedPaths, d.PathsChecked)
+		} else if d.SelfApprovedPaths > 0 {
+			fmt.Fprintf(&b, "- Status: **waiting for OWNERS approval** (%d of %d paths uncovered, %d self-approved by author %s)\n", len(d.Uncovered), d.PathsChecked, d.SelfApprovedPaths, formatInlineCode(d.SelfApprovedBy))
 		} else {
 			fmt.Fprintf(&b, "- Status: **waiting for OWNERS approval** (%d of %d paths uncovered)\n", len(d.Uncovered), d.PathsChecked)
 		}
