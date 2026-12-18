@@ -26,7 +26,7 @@ For full reference details, see [docs/using.md](using.md), [docs/owners.md](owne
 - **No cross-approver veto:** Submitting **Request changes** withdraws only your own earlier approval. Another eligible approver can still approve the PR, matching Prow's `/lgtm cancel` behavior instead of GitHub's native review veto. Use `DO NOT MERGE` when you want to block merge.
 - **Comment reviews are ignored:** Regular review comments do not grant or withdraw approval.
 - **Implicit author self-approval (with second-person review):** Human (`User`) authors listed in `approvers` for a changed path outside `OWNERS` and `.github/` implicitly satisfy ownership for that file (similar to Prow `/approve`), but cannot merge alone: the pull request still requires a GitHub **Approve** review from another user listed in `approvers` or `reviewers` in any `OWNERS` file on the target branch. Changes to `OWNERS` and `.github/` paths cannot be self-approved and still require another eligible `approver`.
-- **Approvals reset on push or retarget:** Pushing a new commit or changing the base branch invalidates earlier approvals.
+- **Approvals reset on push or retarget:** Pushing a new commit or changing the base branch invalidates earlier approving reviews.
 - **Checking what is missing:** While unapproved or held, the `owners` check stays pending (`queued`) instead of red. Open its **Details** page to see uncovered paths, eligible approvers, and any ignored reviews.
 
 ## `OWNERS` Files

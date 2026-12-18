@@ -11,7 +11,7 @@ For exact parsing rules and edge cases, see [pr-gate](pr-gate.md), [owners](owne
    - When enforcement is enabled (`dry_run: false`), pull requests without a qualifying issue are closed and their CI runs are cancelled. Non-collaborators cannot reopen a pull request closed by `github-actions[bot]`; open a new pull request once the issue has `ready-for-pr`.
 2. **Wait for CI on first-time fork pull requests.** GitHub holds workflow runs in `action_required` until a reviewer posts `/ok-to-test`.
 3. **Check the `owners` status check.** While approval is missing or the pull request is held, the `owners` check stays pending (`queued`). Open its **Details** page to see which changed paths still need approval, which GitHub handles can approve each path, and why any review was ignored.
-4. **Keep approvals fresh.** Pushing new commits or changing the target base branch invalidates earlier approvals. Wait for the required review on the updated head commit.
+4. **Keep approvals fresh.** Pushing new commits or changing the target base branch invalidates earlier approving reviews. Wait for the required review on the updated head commit.
 5. **Merge happens through the merge queue.** Once required checks pass, `owners` is green, the pull request is not a draft, and it does not carry `DO NOT MERGE`, the merge bot adds it to GitHub's merge queue automatically. The queue re-checks `owners` against the queued commit chain before merging.
 
 ## Reviewing And Running Commands (Reviewers)
