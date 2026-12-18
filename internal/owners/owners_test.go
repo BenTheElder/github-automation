@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	gh "github.com/agent-substrate/github-automation/internal/github"
@@ -917,7 +918,7 @@ func TestValidateChangedOwners(t *testing.T) {
 }
 
 func TestTreeHasAnyMember(t *testing.T) {
-	t.Run("checks loaded ancestors first, then lazy shallow-first siblings with early exit and skips broken siblings", func(t *testing.T) {
+	t.Run("checks loaded ancestors first, then lazy shallow-first siblings with early exit and skips broken or oversized siblings", func(t *testing.T) {
 		r := &fakeRepoReader{
 			sha: "sha1",
 			entries: []gh.TreeEntry{
@@ -925,6 +926,7 @@ func TestTreeHasAnyMember(t *testing.T) {
 				{Path: "pkg/net/OWNERS", Type: "blob", Mode: "100644"},
 				{Path: "a/OWNERS", Type: "blob", Mode: "100644"},
 				{Path: "b/broken/OWNERS", Type: "blob", Mode: "100644"},
+				{Path: "b/oversized/OWNERS", Type: "blob", Mode: "100644", Size: maxOwnersFileBytes + 1},
 				{Path: "b/sym/OWNERS", Type: "blob", Mode: "120000"},
 				{Path: "c/deep/sub/OWNERS", Type: "blob", Mode: "100644"},
 				{Path: "z/OWNERS", Type: "blob", Mode: "100644"},
@@ -935,6 +937,7 @@ func TestTreeHasAnyMember(t *testing.T) {
 				"pkg/net/OWNERS":           []byte("approvers:\n  - netowner\nreviewers:\n  - netrev\n"),
 				"a/OWNERS":                 []byte("reviewers:\n  - arev\n"),
 				"b/broken/OWNERS":          []byte("unknown_field:\n  - bad\n"),
+				"b/oversized/OWNERS":       []byte("reviewers:\n  - hugerev\n"),
 				"b/sym/OWNERS":             []byte("reviewers:\n  - symrev\n"),
 				"c/deep/sub/OWNERS":        []byte("reviewers:\n  - deeprev\n"),
 				"z/OWNERS":                 []byte("approvers:\n  - zapprover\n"),
@@ -947,65 +950,80 @@ func TestTreeHasAnyMember(t *testing.T) {
 		}
 		// Ancestor hit reads zero additional files, even when preceded by a non-member login.
 		r.readPaths = nil
-		ok, err := tree.HasAnyMember(context.Background(), r, "o", "r", []string{"outsider", "NetRev"})
-		if err != nil || !ok || len(r.readPaths) != 0 {
-			t.Fatalf("expected ancestor hit with 0 reads, ok=%v err=%v reads=%v", ok, err, r.readPaths)
+		ok, note, err := tree.HasAnyMember(context.Background(), r, "o", "r", []string{"outsider", "NetRev"})
+		if err != nil || !ok || note != "" || len(r.readPaths) != 0 {
+			t.Fatalf("expected ancestor hit with 0 reads, ok=%v note=%q err=%v reads=%v", ok, note, err, r.readPaths)
 		}
 		// Shallow sibling hit stops before reading deeper or later siblings.
 		r.readPaths = nil
-		ok, err = tree.HasAnyMember(context.Background(), r, "o", "r", []string{"arev"})
-		if err != nil || !ok || !slices.Equal(r.readPaths, []string{"a/OWNERS"}) {
-			t.Fatalf("expected early exit after a/OWNERS, ok=%v err=%v reads=%v", ok, err, r.readPaths)
+		ok, note, err = tree.HasAnyMember(context.Background(), r, "o", "r", []string{"arev"})
+		if err != nil || !ok || note != "" || !slices.Equal(r.readPaths, []string{"a/OWNERS"}) {
+			t.Fatalf("expected early exit after a/OWNERS, ok=%v note=%q err=%v reads=%v", ok, note, err, r.readPaths)
 		}
 		// Shallow-first ordering checks z/OWNERS before deeper b/broken/OWNERS and matches sibling approvers with multi-login input.
 		r.readPaths = nil
-		ok, err = tree.HasAnyMember(context.Background(), r, "o", "r", []string{"outsider", "ZApprover"})
-		if err != nil || !ok || !slices.Equal(r.readPaths, []string{"a/OWNERS", "z/OWNERS"}) {
-			t.Fatalf("expected shallow-first sibling approver hit at z/OWNERS, ok=%v err=%v reads=%v", ok, err, r.readPaths)
+		ok, note, err = tree.HasAnyMember(context.Background(), r, "o", "r", []string{"outsider", "ZApprover"})
+		if err != nil || !ok || note != "" || !slices.Equal(r.readPaths, []string{"a/OWNERS", "z/OWNERS"}) {
+			t.Fatalf("expected shallow-first sibling approver hit at z/OWNERS, ok=%v note=%q err=%v reads=%v", ok, note, err, r.readPaths)
 		}
-		// Deep sibling match skips malformed b/broken/OWNERS and symlink b/sym/OWNERS without error.
+		// Deep sibling match skips malformed b/broken/OWNERS, oversized b/oversized/OWNERS, and symlink b/sym/OWNERS without error.
 		r.readPaths = nil
-		ok, err = tree.HasAnyMember(context.Background(), r, "o", "r", []string{"outsider", "deeprev"})
-		if err != nil || !ok || !slices.Equal(r.readPaths, []string{"a/OWNERS", "z/OWNERS", "b/broken/OWNERS", "c/deep/sub/OWNERS"}) {
-			t.Fatalf("expected shallow-first deep sibling match past broken/symlink siblings, ok=%v err=%v reads=%v", ok, err, r.readPaths)
+		ok, note, err = tree.HasAnyMember(context.Background(), r, "o", "r", []string{"outsider", "deeprev"})
+		if err != nil || !ok || note != "" || !slices.Equal(r.readPaths, []string{"a/OWNERS", "z/OWNERS", "b/broken/OWNERS", "c/deep/sub/OWNERS"}) {
+			t.Fatalf("expected shallow-first deep sibling match past broken/oversized/symlink siblings, ok=%v note=%q err=%v reads=%v", ok, note, err, r.readPaths)
 		}
-		if slices.Contains(r.readPaths, "b/sym/OWNERS") || slices.Contains(r.readPaths, "vendor/k8s.io/foo/OWNERS") {
-			t.Fatalf("must not read symlink or vendored OWNERS files, reads=%v", r.readPaths)
+		if slices.Contains(r.readPaths, "b/sym/OWNERS") || slices.Contains(r.readPaths, "b/oversized/OWNERS") || slices.Contains(r.readPaths, "vendor/k8s.io/foo/OWNERS") {
+			t.Fatalf("must not read symlink, oversized, or vendored OWNERS files, reads=%v", r.readPaths)
 		}
-		// Symlink sibling and vendored OWNERS never grant membership.
-		ok, err = tree.HasAnyMember(context.Background(), r, "o", "r", []string{"symrev", "vendorrev", "outsider"})
-		if err != nil || ok {
-			t.Fatalf("expected false without error for symlink/vendored/outsider logins, ok=%v err=%v", ok, err)
+		// Symlink, oversized, and vendored OWNERS never grant membership.
+		ok, note, err = tree.HasAnyMember(context.Background(), r, "o", "r", []string{"symrev", "hugerev", "vendorrev", "outsider"})
+		if err != nil || ok || note != "" {
+			t.Fatalf("expected false without error for symlink/oversized/vendored/outsider logins, ok=%v note=%q err=%v", ok, note, err)
+		}
+		// Nil reader fails closed with an error when unloaded siblings must be checked.
+		if _, _, err := tree.HasAnyMember(context.Background(), nil, "o", "r", []string{"arev"}); err == nil {
+			t.Fatal("expected error when RepoReader is nil with unloaded sibling OWNERS files")
 		}
 	})
 
-	t.Run("truncated tree degrades safely to already-loaded ancestors and API errors fail closed", func(t *testing.T) {
+	t.Run("truncated tree degrades safely with note and API errors fail closed", func(t *testing.T) {
 		r := &fakeRepoReader{
 			sha:       "sha1",
 			truncated: true,
+			entries: []gh.TreeEntry{
+				{Path: "OWNERS", Type: "blob", Mode: "100644"},
+				{Path: "pkg/OWNERS", Type: "blob", Mode: "100644"},
+				{Path: "sibling/OWNERS", Type: "blob", Mode: "100644"},
+			},
 			dirTrees: map[string][]gh.TreeEntry{
 				"sha1": {
 					{Path: "OWNERS", Type: "blob", Mode: "100644", SHA: "b-root"},
 					{Path: "pkg", Type: "tree", Mode: "040000", SHA: "t-pkg"},
+					{Path: "sibling", Type: "tree", Mode: "040000", SHA: "t-sib"},
 				},
 				"t-pkg": {
 					{Path: "OWNERS", Type: "blob", Mode: "100644", SHA: "b-pkg"},
 				},
+				"t-sib": {
+					{Path: "OWNERS", Type: "blob", Mode: "100644", SHA: "b-sib"},
+				},
 			},
 			files: map[string][]byte{
-				"OWNERS":     []byte("approvers:\n  - root\n"),
-				"pkg/OWNERS": []byte("approvers:\n  - pkgowner\nreviewers:\n  - pkgrev\n"),
+				"OWNERS":         []byte("approvers:\n  - root\n"),
+				"pkg/OWNERS":     []byte("approvers:\n  - pkgowner\nreviewers:\n  - pkgrev\n"),
+				"sibling/OWNERS": []byte("reviewers:\n  - sibrev\n"),
 			},
 		}
 		tree, err := LoadFromSHA(context.Background(), r, "o", "r", "sha1", []string{"pkg/file.go"})
 		if err != nil {
 			t.Fatalf("LoadFromSHA on truncated tree failed: %v", err)
 		}
-		if ok, err := tree.HasAnyMember(context.Background(), r, "o", "r", []string{"pkgrev"}); err != nil || !ok {
-			t.Fatalf("expected ancestor hit on truncated tree, ok=%v err=%v", ok, err)
+		if ok, note, err := tree.HasAnyMember(context.Background(), r, "o", "r", []string{"pkgrev"}); err != nil || !ok || note != "" {
+			t.Fatalf("expected ancestor hit on truncated tree, ok=%v note=%q err=%v", ok, note, err)
 		}
-		if ok, err := tree.HasAnyMember(context.Background(), r, "o", "r", []string{"outsider"}); err != nil || ok {
-			t.Fatalf("expected truncated tree miss to degrade safely to (false, nil), ok=%v err=%v", ok, err)
+		// Real sibling member cannot be scanned on a truncated tree: returns (false, note, nil).
+		if ok, note, err := tree.HasAnyMember(context.Background(), r, "o", "r", []string{"sibrev"}); err != nil || ok || !strings.Contains(note, "truncated") {
+			t.Fatalf("expected truncated tree sibling miss to degrade safely with note, ok=%v note=%q err=%v", ok, note, err)
 		}
 
 		// Non-truncated tree surfaces GetFileRaw errors rather than swallowing them.
@@ -1024,12 +1042,12 @@ func TestTreeHasAnyMember(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LoadFromSHA failed: %v", err)
 		}
-		if _, err := treeErr.HasAnyMember(context.Background(), rErr, "o", "r", []string{"someone"}); err == nil {
+		if _, _, err := treeErr.HasAnyMember(context.Background(), rErr, "o", "r", []string{"someone"}); err == nil {
 			t.Fatal("expected GetFileRaw failure to return an error")
 		}
 	})
 
-	t.Run("caps lazy sibling reads at MaxPeerOwnersFiles", func(t *testing.T) {
+	t.Run("caps lazy sibling reads at MaxPeerOwnersFiles and reports cap note", func(t *testing.T) {
 		entries := []gh.TreeEntry{{Path: "OWNERS", Type: "blob", Mode: "100644"}}
 		files := map[string][]byte{"OWNERS": []byte("approvers:\n  - root\n")}
 		for i := 0; i < MaxPeerOwnersFiles+5; i++ {
@@ -1047,9 +1065,9 @@ func TestTreeHasAnyMember(t *testing.T) {
 			t.Fatalf("LoadFromSHA failed: %v", err)
 		}
 		r.readPaths = nil
-		ok, err := tree.HasAnyMember(context.Background(), r, "o", "r", []string{"beyondcap"})
-		if err != nil || ok {
-			t.Fatalf("expected peer beyond MaxPeerOwnersFiles to fail closed without error, ok=%v err=%v", ok, err)
+		ok, note, err := tree.HasAnyMember(context.Background(), r, "o", "r", []string{"beyondcap"})
+		if err != nil || ok || !strings.Contains(note, "200-file cap") {
+			t.Fatalf("expected peer beyond MaxPeerOwnersFiles to fail closed with cap note, ok=%v note=%q err=%v", ok, note, err)
 		}
 		if len(r.readPaths) != MaxPeerOwnersFiles {
 			t.Fatalf("expected %d sibling reads (cap), got %d", MaxPeerOwnersFiles, len(r.readPaths))

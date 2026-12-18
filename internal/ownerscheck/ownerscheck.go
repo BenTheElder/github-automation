@@ -117,8 +117,9 @@ type SkippedReview struct {
 
 // UncoveredPath records a changed file lacking an eligible approver
 type UncoveredPath struct {
-	Path      string
-	Approvers []string
+	Path                string
+	Approvers           []string
+	SelfApprovalBlocked bool // true when the PR author is eligible for Path but Path is an OWNERS or .github path
 }
 
 // PRDecision holds the full OWNERS evaluation trace for one PR
@@ -132,6 +133,7 @@ type PRDecision struct {
 	SelfApprovedBy    string // PR author login when SelfApprovedPaths > 0
 	SelfApprovedPaths int    // changed paths covered via implicit author self-approval
 	NeedsPeerReview   bool   // true when all paths are covered via self-approval on an unheld PR but no other OWNERS member approved
+	PeerLookupNote    string // optional note when sibling OWNERS peer lookup was truncated or capped
 	ValidApprovals    []ValidApproval
 	SkippedReviews    []SkippedReview
 	Uncovered         []UncoveredPath
@@ -1603,7 +1605,7 @@ func evaluatePRWithOpts(ctx context.Context, client PRClient, opts Options, pr *
 		approverSet[strings.ToLower(a.Login)] = struct{}{}
 	}
 
-	authorCanSelfApprove := pr.User.Login != "" && !isBotUser(pr.User)
+	authorCanSelfApprove := isHumanUser(pr.User)
 	authorLower := strings.ToLower(pr.User.Login)
 
 	for _, p := range checkPaths {
@@ -1615,14 +1617,20 @@ func evaluatePRWithOpts(ctx context.Context, client PRClient, opts Options, pr *
 				break
 			}
 		}
-		if !covered && authorCanSelfApprove && !owners.IsOwnersPath(p) && slices.Contains(eligible, authorLower) {
-			covered = true
-			dec.SelfApprovedPaths++
+		selfBlocked := false
+		if !covered && authorCanSelfApprove && slices.Contains(eligible, authorLower) {
+			if owners.IsOwnersPath(p) || owners.IsRootOnlyPath(p) {
+				selfBlocked = true
+			} else {
+				covered = true
+				dec.SelfApprovedPaths++
+			}
 		}
 		if !covered {
 			dec.Uncovered = append(dec.Uncovered, UncoveredPath{
-				Path:      p,
-				Approvers: eligible,
+				Path:                p,
+				Approvers:           eligible,
+				SelfApprovalBlocked: selfBlocked,
 			})
 		}
 	}
@@ -1632,11 +1640,14 @@ func evaluatePRWithOpts(ctx context.Context, client PRClient, opts Options, pr *
 		if !dec.Held && len(dec.Uncovered) == 0 {
 			// author self-approval still requires an approving review from another OWNERS member
 			peerLogins := peerApprovalLogins(dec.ValidApprovals)
-			hasPeerReview, err := tree.HasAnyMember(ctx, client, owner, repo, peerLogins)
+			hasPeerReview, incompleteReason, err := tree.HasAnyMember(ctx, client, owner, repo, peerLogins)
 			if err != nil {
 				return dec, nil, fmt.Errorf("failed to check peer OWNERS membership for branch %q: %w", pr.Base.Ref, err)
 			}
 			dec.NeedsPeerReview = !hasPeerReview
+			if !hasPeerReview && incompleteReason != "" {
+				dec.PeerLookupNote = incompleteReason
+			}
 		}
 	}
 
@@ -1667,6 +1678,10 @@ func evaluatePRWithOpts(ctx context.Context, client PRClient, opts Options, pr *
 		}
 	}
 	return dec, pathSet, nil
+}
+
+func isHumanUser(u gh.User) bool {
+	return u.Login != "" && strings.EqualFold(u.Type, "User") && !strings.HasSuffix(strings.ToLower(u.Login), "[bot]")
 }
 
 func isBotUser(u gh.User) bool {
@@ -1820,6 +1835,9 @@ func buildResult(targetSHA, holdLabel string, decisions []PRDecision, groupByBas
 			}
 		} else if len(d.Uncovered) == 0 && d.NeedsPeerReview {
 			fmt.Fprintf(&b, "- Status: **waiting for OWNERS approval** (author %s self-approved %d of %d paths; requires an approving review from another OWNERS member)\n", formatInlineCode(d.SelfApprovedBy), d.SelfApprovedPaths, d.PathsChecked)
+			if d.PeerLookupNote != "" {
+				fmt.Fprintf(&b, "- Note: %s\n", d.PeerLookupNote)
+			}
 		} else if d.SelfApprovedPaths > 0 {
 			fmt.Fprintf(&b, "- Status: **waiting for OWNERS approval** (%d of %d paths uncovered, %d self-approved by author %s)\n", len(d.Uncovered), d.PathsChecked, d.SelfApprovedPaths, formatInlineCode(d.SelfApprovedBy))
 		} else {
@@ -1843,7 +1861,11 @@ func buildResult(targetSHA, holdLabel string, decisions []PRDecision, groupByBas
 				limit = 30
 			}
 			for _, u := range d.Uncovered[:limit] {
-				fmt.Fprintf(&b, "- %s: requires one of %s\n", formatInlineCode(u.Path), formatHandles(u.Approvers))
+				if u.SelfApprovalBlocked {
+					fmt.Fprintf(&b, "- %s: requires one of %s (OWNERS and .github/ paths cannot be self-approved)\n", formatInlineCode(u.Path), formatHandles(u.Approvers))
+				} else {
+					fmt.Fprintf(&b, "- %s: requires one of %s\n", formatInlineCode(u.Path), formatHandles(u.Approvers))
+				}
 			}
 			if len(d.Uncovered) > limit {
 				fmt.Fprintf(&b, "- ... and %d more uncovered paths\n", len(d.Uncovered)-limit)

@@ -51,6 +51,7 @@ type fakeClient struct {
 	comments           []string
 	updatedIDs         []int64
 	listTreeCalls      int
+	getFileCalls       int
 }
 
 func (f *fakeClient) GetBranchHeadSHA(_ context.Context, _, _, branch string) (string, error) {
@@ -75,6 +76,7 @@ func (f *fakeClient) ListTreeNonRecursive(context.Context, string, string, strin
 	return nil, false, errors.New("not implemented")
 }
 func (f *fakeClient) GetFileRaw(_ context.Context, _, _, ref, p string) ([]byte, error) {
+	f.getFileCalls++
 	if m := f.owners[ref]; m != nil {
 		if b, ok := m[p]; ok {
 			return b, nil
@@ -839,7 +841,7 @@ func TestMergeQueueSync(t *testing.T) {
 		}
 	})
 
-	t.Run("self-approved PR enqueues with sibling OWNERS member, dequeues when removed, and skips EvaluatePR on unqueued queued check", func(t *testing.T) {
+	t.Run("self-approved PR enqueues with sibling OWNERS member, dequeues when removed, skips EvaluatePR on unqueued non-passing checks, and caches reads across sweep", func(t *testing.T) {
 		fc := &fakeClient{
 			branchSHAs: map[string]string{"main": "base1"},
 			owners: map[string]map[string][]byte{
@@ -852,7 +854,7 @@ func TestMergeQueueSync(t *testing.T) {
 			prs: map[int]*gh.PullRequest{
 				5: {
 					Number: 5, NodeID: "PR_5", State: "open",
-					User: gh.User{ID: 20, Login: "netowner"},
+					User: gh.User{ID: 20, Login: "netowner", Type: "User"},
 					Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "sha5"},
 					ChangedFiles: 1, Commits: 1,
 				},
@@ -874,21 +876,73 @@ func TestMergeQueueSync(t *testing.T) {
 			t.Fatalf("expected queued self-approved PR to dequeue after sibling reviewer removed, acts=%+v err=%v", acts, err)
 		}
 
-		// Unqueued PR with resting queued owners check and no auto-merge skips EvaluatePR (0 ListTree calls).
+		// Unqueued PR with non-passing owners check (queued, evaluating, failing) skips EvaluatePR unless AutoMerge is enabled AND armed.
 		fc.mqEntries = nil
-		fc.listTreeCalls = 0
-		fc.checks["sha5"] = []gh.CheckRun{{ID: 2, Name: "owners", Status: "queued", Output: gh.CheckRunOutput{Title: "Waiting for OWNERS approval"}, App: ownersApp}}
-		acts, err = Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 5, OwnersAppID: ownersApp.ID})
-		if err != nil || len(acts) != 1 || acts[0].Action != "noop" || fc.listTreeCalls != 0 {
-			t.Fatalf("expected unqueued resting queued PR to noop without EvaluatePR, acts=%+v listTreeCalls=%d err=%v", acts, fc.listTreeCalls, err)
+		for _, cr := range []gh.CheckRun{
+			{ID: 2, Name: "owners", Status: "queued", Output: gh.CheckRunOutput{Title: "Waiting for OWNERS approval"}, App: ownersApp},
+			{ID: 3, Name: "owners", Status: "queued", Output: gh.CheckRunOutput{Title: "Evaluating OWNERS"}, App: ownersApp},
+			{ID: 4, Name: "owners", Status: "completed", Conclusion: "failure", App: ownersApp},
+		} {
+			fc.checks["sha5"] = []gh.CheckRun{cr}
+			// AutoMerge: true with pr.AutoMerge == nil -> still skips.
+			fc.prs[5].AutoMerge = nil
+			fc.listTreeCalls = 0
+			acts, err = Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 5, OwnersAppID: ownersApp.ID, AutoMerge: true})
+			if err != nil || len(acts) != 1 || acts[0].Action != "noop" || fc.listTreeCalls != 0 {
+				t.Fatalf("status=%s/%s AutoMerge=true,nil: expected noop without EvaluatePR, acts=%+v listTreeCalls=%d err=%v", cr.Status, cr.Conclusion, acts, fc.listTreeCalls, err)
+			}
+			// AutoMerge: false with pr.AutoMerge != nil -> still skips.
+			fc.prs[5].AutoMerge = &gh.AutoMerge{MergeMethod: "SQUASH"}
+			fc.listTreeCalls = 0
+			acts, err = Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 5, OwnersAppID: ownersApp.ID, AutoMerge: false})
+			if err != nil || len(acts) != 1 || acts[0].Action != "noop" || fc.listTreeCalls != 0 {
+				t.Fatalf("status=%s/%s AutoMerge=false,non-nil: expected noop without EvaluatePR, acts=%+v listTreeCalls=%d err=%v", cr.Status, cr.Conclusion, acts, fc.listTreeCalls, err)
+			}
 		}
 
-		// Unqueued PR with resting queued owners check AND AutoMerge enabled must still run EvaluatePR and disable auto-merge.
+		// Unqueued PR with resting queued owners check AND AutoMerge enabled+armed must still run EvaluatePR and disable auto-merge.
+		fc.checks["sha5"] = []gh.CheckRun{{ID: 2, Name: "owners", Status: "queued", Output: gh.CheckRunOutput{Title: "Waiting for OWNERS approval"}, App: ownersApp}}
 		fc.prs[5].AutoMerge = &gh.AutoMerge{MergeMethod: "SQUASH"}
 		fc.listTreeCalls = 0
 		acts, err = Run(context.Background(), fc, Options{Owner: "o", Repo: "r", PRNumber: 5, OwnersAppID: ownersApp.ID, AutoMerge: true})
 		if err != nil || len(acts) != 1 || acts[0].Action != "auto_merge_disabled" || len(fc.autoMergeOff) != 1 || fc.listTreeCalls != 1 {
 			t.Fatalf("expected unqueued auto-merge PR with resting queued owners check to evaluate and disable auto-merge, acts=%+v off=%v listTreeCalls=%d err=%v", acts, fc.autoMergeOff, fc.listTreeCalls, err)
+		}
+
+		// --sweep-queued caches immutable tree and sibling OWNERS reads across multiple queued PRs on the same base SHA.
+		fcSweep := &fakeClient{
+			branchSHAs: map[string]string{"main": "base1"},
+			owners: map[string]map[string][]byte{
+				"base1": {
+					"OWNERS":             []byte("approvers:\n  - rootowner\n"),
+					"pkg/net/OWNERS":     []byte("approvers:\n  - netowner\n"),
+					"pkg/storage/OWNERS": []byte("reviewers:\n  - storagerev\n"),
+				},
+			},
+			prs: map[int]*gh.PullRequest{
+				10: {Number: 10, NodeID: "PR_10", State: "open", User: gh.User{ID: 20, Login: "netowner", Type: "User"}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "sha10"}, ChangedFiles: 1, Commits: 1},
+				11: {Number: 11, NodeID: "PR_11", State: "open", User: gh.User{ID: 20, Login: "netowner", Type: "User"}, Base: gh.PullRequestRef{Ref: "main"}, Head: gh.PullRequestRef{SHA: "sha11"}, ChangedFiles: 1, Commits: 1},
+			},
+			files: map[int][]gh.PullRequestFile{
+				10: {{Filename: "pkg/net/dial.go"}},
+				11: {{Filename: "pkg/net/dial.go"}},
+			},
+			reviews: map[int][]gh.Review{
+				10: {{ID: 1, User: gh.User{ID: 31, Login: "storagerev"}, State: "APPROVED", CommitID: "sha10"}},
+				11: {{ID: 2, User: gh.User{ID: 31, Login: "storagerev"}, State: "APPROVED", CommitID: "sha11"}},
+			},
+			checks: map[string][]gh.CheckRun{
+				"sha10": {{ID: 1, Name: "owners", Status: "completed", Conclusion: "success", App: ownersApp}},
+				"sha11": {{ID: 2, Name: "owners", Status: "completed", Conclusion: "success", App: ownersApp}},
+			},
+			mqEntries: map[string][]gh.MergeQueueEntry{"main": {{PRNumber: 10, PRNodeID: "PR_10"}, {PRNumber: 11, PRNodeID: "PR_11"}}},
+		}
+		acts, err = Run(context.Background(), fcSweep, Options{Owner: "o", Repo: "r", OwnersAppID: ownersApp.ID, Branches: []string{"main"}, SweepQueued: true})
+		if err != nil || len(acts) != 2 || len(fcSweep.dequeued) != 0 {
+			t.Fatalf("expected both queued self-approved PRs to stay queued, acts=%+v dequeued=%v err=%v", acts, fcSweep.dequeued, err)
+		}
+		if fcSweep.listTreeCalls != 1 || fcSweep.getFileCalls != 3 {
+			t.Fatalf("expected cached sweep reads (1 ListTree, 3 GetFileRaw), got listTreeCalls=%d getFileCalls=%d", fcSweep.listTreeCalls, fcSweep.getFileCalls)
 		}
 	})
 }

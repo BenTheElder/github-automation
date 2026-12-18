@@ -687,7 +687,7 @@ func (t *Tree) IsRootApprover(login string) bool {
 	return slices.Contains(t.byDir["."].Approvers, strings.ToLower(login))
 }
 
-// IsAnyApprover reports whether login appears as an approver in any OWNERS file
+// IsAnyApprover reports whether login appears as an approver in any loaded OWNERS file
 func (t *Tree) IsAnyApprover(login string) bool {
 	lower := strings.ToLower(login)
 	for _, cfg := range t.byDir {
@@ -698,7 +698,7 @@ func (t *Tree) IsAnyApprover(login string) bool {
 	return false
 }
 
-// IsAnyMember reports whether login appears as an approver or reviewer in any OWNERS file
+// IsAnyMember reports whether login appears as an approver or reviewer in any loaded OWNERS file
 func (t *Tree) IsAnyMember(login string) bool {
 	lower := strings.ToLower(login)
 	for _, cfg := range t.byDir {
@@ -712,14 +712,15 @@ func (t *Tree) IsAnyMember(login string) bool {
 // HasAnyMember reports whether any login in logins appears as an approver or reviewer
 // in any active OWNERS file at the commit this tree was loaded from.
 // Already-loaded OWNERS files are checked first. Remaining active 100644 OWNERS files
-// from the initial tree listing are fetched lazily (shallowest first, capped at
-// MaxPeerOwnersFiles) without re-listing the git tree, stopping on the first match.
-// On truncated git trees or past MaxPeerOwnersFiles, lookup fails closed to already-checked
-// files. Unrelated sibling OWNERS files with invalid syntax are skipped so they grant no
-// membership without breaking directory isolation; API/transport errors are returned.
-func (t *Tree) HasAnyMember(ctx context.Context, r RepoReader, owner, repo string, logins []string) (bool, error) {
+// within maxOwnersFileBytes from the initial tree listing are fetched lazily (shallowest
+// first, capped at MaxPeerOwnersFiles) without re-listing the git tree, stopping on the
+// first match. On truncated git trees or past MaxPeerOwnersFiles, lookup fails closed to
+// already-checked files and returns a non-empty incompleteReason. Unrelated sibling OWNERS
+// files with invalid syntax are skipped so they grant no membership without breaking
+// directory isolation; API/transport errors and nil readers for unloaded siblings fail closed.
+func (t *Tree) HasAnyMember(ctx context.Context, r RepoReader, owner, repo string, logins []string) (bool, string, error) {
 	if len(logins) == 0 {
-		return false, nil
+		return false, "", nil
 	}
 	needles := make([]string, 0, len(logins))
 	seen := make(map[string]struct{}, len(logins))
@@ -733,22 +734,33 @@ func (t *Tree) HasAnyMember(ctx context.Context, r RepoReader, owner, repo strin
 		}
 		seen[lower] = struct{}{}
 		if t.IsAnyMember(lower) {
-			return true, nil
+			return true, "", nil
 		}
 		needles = append(needles, lower)
 	}
-	if len(needles) == 0 || t.truncated || t.baseSHA == "" || len(t.unloadedOwners) == 0 || r == nil {
-		return false, nil
+	if len(needles) == 0 {
+		return false, "", nil
+	}
+	if t.truncated {
+		return false, "git tree was truncated; only root and ancestor OWNERS files were checked", nil
+	}
+	if t.baseSHA == "" || len(t.unloadedOwners) == 0 {
+		return false, "", nil
+	}
+	if r == nil {
+		return false, "", fmt.Errorf("repo reader is required to check unloaded OWNERS files at %s", t.baseSHA)
 	}
 
 	limit := len(t.unloadedOwners)
+	capped := false
 	if limit > MaxPeerOwnersFiles {
 		limit = MaxPeerOwnersFiles
+		capped = true
 	}
 	for _, p := range t.unloadedOwners[:limit] {
 		data, err := r.GetFileRaw(ctx, owner, repo, t.baseSHA, p)
 		if err != nil {
-			return false, fmt.Errorf("failed to read %q at %s: %w", p, t.baseSHA, err)
+			return false, "", fmt.Errorf("failed to read %q at %s: %w", p, t.baseSHA, err)
 		}
 		cfg, err := Parse(data)
 		if err != nil {
@@ -757,11 +769,14 @@ func (t *Tree) HasAnyMember(ctx context.Context, r RepoReader, owner, repo strin
 		}
 		for _, lower := range needles {
 			if slices.Contains(cfg.Approvers, lower) || slices.Contains(cfg.Reviewers, lower) {
-				return true, nil
+				return true, "", nil
 			}
 		}
 	}
-	return false, nil
+	if capped {
+		return false, fmt.Sprintf("sibling OWNERS scan reached the %d-file cap; only root, ancestor, and the first %d sibling OWNERS files were checked", MaxPeerOwnersFiles, MaxPeerOwnersFiles), nil
+	}
+	return false, "", nil
 }
 
 // AncestorOwnersPaths returns all candidate OWNERS file paths along ancestor directories of paths
@@ -870,7 +885,7 @@ func LoadFromSHA(ctx context.Context, r RepoReader, owner, repo, sha string, cha
 			}
 			approx := strings.TrimLeft(path.Clean(entry.Path), "/")
 			if _, needed := candidateSet[approx]; !needed {
-				if clean, err := CleanPath(entry.Path); err == nil && !isIgnoredOwnersDir(path.Dir(clean)) && entry.Mode == "100644" {
+				if clean, err := CleanPath(entry.Path); err == nil && !isIgnoredOwnersDir(path.Dir(clean)) && entry.Mode == "100644" && entry.Size <= maxOwnersFileBytes {
 					unloadedInTree[clean] = struct{}{}
 				}
 				continue
