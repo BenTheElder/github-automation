@@ -327,7 +327,7 @@ func Run(ctx context.Context, client Client, opts Options) ([]PRAction, error) {
 				continue
 			}
 			// unqueued PRs without auto-merge cannot be enqueued or dequeued while owners is resting queued
-			if state == checkQueued && !queued && !(opts.AutoMerge && pr.AutoMerge != nil) {
+			if state == checkQueued && !queued && (!opts.AutoMerge || pr.AutoMerge == nil) {
 				actions = append(actions, PRAction{PRNumber: pr.Number, Action: "noop", Reason: reason})
 				continue
 			}
